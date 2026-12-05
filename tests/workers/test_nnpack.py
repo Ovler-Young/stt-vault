@@ -16,7 +16,7 @@ def test_cpu_factory_suppresses_fake_nnpack_warning_before_construction(
     class FakeDiarizer:
         def __init__(self, *, device: str, warmup: bool, quiet: bool) -> None:
             assert device == "cpu"
-            assert warmup
+            assert not warmup
             assert quiet
             calls.append("construct")
             if nnpack_enabled:
@@ -38,7 +38,7 @@ def test_cpu_factory_suppresses_fake_nnpack_warning_before_construction(
     senko.Diarizer = FakeDiarizer
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "senko", senko)
-    FakeDiarizer(device="cpu", warmup=True, quiet=True)
+    FakeDiarizer(device="cpu", warmup=False, quiet=True)
 
     assert "Could not initialize NNPACK" in capsys.readouterr().err
     calls.clear()

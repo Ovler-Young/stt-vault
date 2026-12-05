@@ -69,6 +69,15 @@ class KnownSpeaker(TypedDict):
     updated_at: int
 
 
+class SpeakerExemplar(TypedDict):
+    """A local speaker centroid that a user confirmed as a known speaker."""
+
+    speaker_id: str
+    asset_id: str
+    local_speaker: str
+    centroid: list[float]
+
+
 class AssetRecord(TypedDict, total=False):
     id: str
     filename: str

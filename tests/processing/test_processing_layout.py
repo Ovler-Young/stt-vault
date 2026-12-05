@@ -25,5 +25,8 @@ def test_diarization_package_owns_its_cohesive_modules() -> None:
     assert diarization_modules == {
         "__init__.py",
         "contracts.py",
+        "embeddings.py",
         "instrumentation.py",
+        "spectral.py",
+        "vad.py",
     }

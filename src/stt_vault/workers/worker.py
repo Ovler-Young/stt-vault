@@ -1,12 +1,13 @@
 import threading
 import uuid
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Protocol
 
 from stt_vault.core.config import Settings
 from stt_vault.core.models.records import AssetRecord, ErrorRecord, ExportPaths, TranscriptSegment
 from stt_vault.persistence.workspace.worker_repository import SqliteWorkerRepository
-from stt_vault.processing.diarization import DiarizerManager
+from stt_vault.processing.diarization import DiarizerManager, senko_diarizer_factory
 
 from .worker_completion import CompletionStage
 from .worker_exports import TranscriptExportStage, VisualEventStage
@@ -35,6 +36,7 @@ def create_diarizer(settings: Settings) -> DiarizerManager:
     return DiarizerManager(
         device=settings.senko_device,
         idle_timeout_seconds=settings.diarizer_idle_timeout_seconds,
+        diarizer_factory=senko_diarizer_factory(settings.clustering_max_memory_mb),
     )
 
 
@@ -117,7 +119,13 @@ class Worker:
         asset = self.repository.get_asset(asset_id)
         if asset is None:
             return
-        with ProcessingWorkspace(self.settings.tmp_dir, asset_id) as work_dir:
+        # Slide-change detection decodes the whole video but only needs the original file, so it
+        # runs alongside audio preparation, diarization and transcription instead of after them.
+        with (
+            ProcessingWorkspace(self.settings.tmp_dir, asset_id) as work_dir,
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="stt-vault-visual") as pool,
+        ):
+            visual_exports = pool.submit(self.visual_events.detect, asset_id, asset)
             wav_path, duration = self.media_preparation.prepare(asset_id, asset)
             prepared = self.diarization.diarize(asset_id, wav_path, duration)
             transcript_segments, error = self.transcription.transcribe(
@@ -125,7 +133,7 @@ class Worker:
             )
             if error is not None:
                 exports = self._write_exports(
-                    asset_id, asset, prepared, transcript_segments, partial=True
+                    asset_id, asset, prepared, transcript_segments, visual_exports, partial=True
                 )
                 self.completion.complete_partial(
                     asset_id, prepared, transcript_segments, exports, error
@@ -133,7 +141,7 @@ class Worker:
                 return
 
             exports = self._write_exports(
-                asset_id, asset, prepared, transcript_segments, partial=False
+                asset_id, asset, prepared, transcript_segments, visual_exports, partial=False
             )
             self.completion.complete(asset_id, prepared, transcript_segments, exports)
 
@@ -143,11 +151,12 @@ class Worker:
         asset: AssetRecord,
         prepared: PreparedAsset,
         segments: list[TranscriptSegment],
+        visual_exports: Future[ExportPaths],
         *,
         partial: bool,
     ) -> ExportPaths:
         exports = self.transcript_exports.write(
             asset_id, asset, prepared, segments, partial=partial
         )
-        exports.update(self.visual_events.detect(asset_id, asset))
+        exports.update(visual_exports.result())
         return exports

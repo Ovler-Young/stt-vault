@@ -7,6 +7,7 @@ from stt_vault.core.models.records import (
     ErrorRecord,
     ExportPaths,
     KnownSpeaker,
+    SpeakerExemplar,
     SpeakerSegment,
     TranscriptSegment,
     VisualEvent,
@@ -69,6 +70,9 @@ class SqliteWorkerRepository:
 
     def list_speakers(self) -> list[KnownSpeaker]:
         return db.list_speakers(self.db_path)
+
+    def list_speaker_exemplars(self) -> list[SpeakerExemplar]:
+        return db.list_speaker_exemplars(self.db_path)
 
     def add_event(
         self,

@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     job_lease_seconds: int = Field(default=120, alias="JOB_LEASE_SECONDS")
     diarizer_idle_timeout_seconds: int = Field(default=900, alias="DIARIZER_IDLE_TIMEOUT_SECONDS")
     senko_device: str = Field(default="auto", alias="SENKO_DEVICE")
+    clustering_max_memory_mb: float = Field(default=512, gt=0, alias="CLUSTERING_MAX_MEMORY_MB")
 
     app_host: str = Field(default="0.0.0.0", alias="APP_HOST")
     app_port: int = Field(default=8080, alias="APP_PORT")

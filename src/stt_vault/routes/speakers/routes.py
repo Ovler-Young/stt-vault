@@ -8,11 +8,13 @@ from stt_vault.core.models.api import (
     SpeakerDeleteResponse,
     SpeakerRecomputeResponse,
     SpeakerResponse,
+    SpeakerThresholdCalibrationResponse,
 )
 from stt_vault.core.models.requests import SpeakerMergeRequest, SpeakerNameRequest
 from stt_vault.persistence import db
 from stt_vault.processing.asset_exports import rewrite_asset_exports
 from stt_vault.services.speaker_service import (
+    calibrate_speaker_threshold,
     clean_display_name,
     recompute_asset_speaker_matches,
 )
@@ -28,6 +30,14 @@ def register_speaker_routes(app: FastAPI, settings: Settings) -> None:
     @router.get("/api/speakers", response_model=list[SpeakerResponse])
     def list_speakers(_: Annotated[None, Depends(require_admin)]) -> list[SpeakerResponse]:
         return [speaker_response(speaker) for speaker in db.list_speakers(settings.stt_db_path)]
+
+    @router.get(
+        "/api/speakers/threshold-calibration",
+        dependencies=[Depends(require_admin)],
+        response_model=SpeakerThresholdCalibrationResponse,
+    )
+    def speaker_threshold_calibration() -> SpeakerThresholdCalibrationResponse:
+        return SpeakerThresholdCalibrationResponse(**calibrate_speaker_threshold(settings))
 
     @router.put(
         "/api/speakers/{speaker_id}",

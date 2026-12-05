@@ -105,7 +105,7 @@ def test_senko_factory_disables_nnpack_before_cpu_model_construction(
 
     class FakeDiarizer:
         def __init__(self, *, device: str, warmup: bool, quiet: bool) -> None:
-            assert warmup
+            assert not warmup
             assert quiet
             calls.append(f"construct:{device}")
 
@@ -136,7 +136,7 @@ def test_public_senko_runtime_preserves_diarization_payload_through_manager(
 ) -> None:
     class PublicDiarizer:
         def __init__(self, *, device: str, warmup: bool, quiet: bool) -> None:
-            assert (device, warmup, quiet) == ("cuda", True, True)
+            assert (device, warmup, quiet) == ("cuda", False, True)
 
         def diarize(self, wav_path: str, *, generate_colors: bool) -> ProviderDiarizationPayload:
             assert wav_path == "audio.wav"
@@ -222,7 +222,7 @@ def test_cpu_nnpack_disable_preserves_native_inference_output_and_suppresses_war
 
                 def __init__(self, *, device, warmup, quiet):
                     assert device == "cpu"
-                    assert warmup
+                    assert not warmup
                     assert quiet
                     type(self).output = run_model()
 

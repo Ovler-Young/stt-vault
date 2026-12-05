@@ -76,7 +76,11 @@ Important optional settings:
 - `OPENAI_CONCURRENCY`: concurrent transcription requests
 - `DIARIZATION_CONCURRENCY`: concurrent local diarization jobs, usually `1` on CPU
 - `DIARIZER_IDLE_TIMEOUT_SECONDS`: unload the in-process Senko diarizer after idle time
-- `SPEAKER_SIMILARITY_THRESHOLD`: centroid similarity threshold for speaker identity matching
+- `CLUSTERING_MAX_MEMORY_MB`: peak memory for speaker clustering (default `512`, about 5,600
+  embedding windows). Longer recordings are clustered in consecutive chunks that fit, then merged
+- `SPEAKER_SIMILARITY_THRESHOLD`: similarity threshold for speaker identity matching. Once you have
+  labelled speakers in several recordings, `GET /api/speakers/threshold-calibration` reports how
+  well the current value separates them and suggests one
 - `ADMIN_PASSWORD`: password accepted only by `POST /api/auth/token`
 - `JWT_SECRET`: required signing secret for application-issued JWT access tokens
 - `JWT_ISSUER`, `JWT_AUDIENCE`: JWT validation claims, with defaults suitable for this application

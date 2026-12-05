@@ -57,6 +57,13 @@ def register_asset_speaker_routes(app: FastAPI, settings: Settings) -> None:
             display_name,
             1.0,
         )
+        db.upsert_speaker_exemplar(
+            settings.stt_db_path,
+            speaker_id,
+            asset_id,
+            local_speaker,
+            centroid,
+        )
         updated_asset_ids = recompute_asset_speaker_matches(
             settings,
             db.list_asset_ids_with_speaker_centroids(settings.stt_db_path),

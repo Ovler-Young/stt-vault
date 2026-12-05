@@ -5,9 +5,14 @@ from typing import Protocol
 
 from stt_vault.core.config import Settings
 from stt_vault.core.models.api import JsonValue
-from stt_vault.core.models.records import AssetRecord, KnownSpeaker, TranscriptSegment
+from stt_vault.core.models.records import (
+    AssetRecord,
+    KnownSpeaker,
+    SpeakerExemplar,
+    TranscriptSegment,
+)
 from stt_vault.persistence.workspace.worker_repository import SqliteWorkerRepository
-from stt_vault.processing.diarization import match_speakers
+from stt_vault.processing.diarization import confirmed_local_speakers, match_speakers
 from stt_vault.processing.speaker_attribution import attribute_speakers
 from stt_vault.processing.transcription import (
     ChunkDoneCallback,
@@ -63,6 +68,8 @@ class TranscriptionRepository(Protocol):
     ) -> None: ...
 
     def list_speakers(self) -> list[KnownSpeaker]: ...
+
+    def list_speaker_exemplars(self) -> list[SpeakerExemplar]: ...
 
     def update_stage(self, asset_id: str, stage: str) -> None: ...
 
@@ -141,12 +148,24 @@ class SpeakerReconciler:
         self.repository = repository or SqliteWorkerRepository(settings.stt_db_path)
 
     def reconcile(
-        self, prepared: PreparedAsset, segments: list[TranscriptSegment]
+        self,
+        prepared: PreparedAsset,
+        segments: list[TranscriptSegment],
+        *,
+        asset_id: str | None = None,
     ) -> list[TranscriptSegment]:
+        exemplars = self.repository.list_speaker_exemplars()
+        confirmed = (
+            confirmed_local_speakers(asset_id, prepared.speaker_centroids, exemplars)
+            if asset_id is not None
+            else {}
+        )
         matches = match_speakers(
             prepared.speaker_centroids,
             self.repository.list_speakers(),
             self.settings.speaker_similarity_threshold,
+            exemplars=exemplars,
+            confirmed=confirmed,
         )
         return apply_speaker_names(attribute_speakers(segments, prepared.raw_segments), matches)
 
@@ -276,7 +295,9 @@ class TranscriptionStage:
             )
         except Exception as error:
             return self.speaker_reconciler.reconcile(
-                prepared, self.chunk_persistence.recorded_segments(asset_id)
+                prepared, self.chunk_persistence.recorded_segments(asset_id), asset_id=asset_id
             ), error
         recorded = self.chunk_persistence.recorded_segments(asset_id)
-        return self.speaker_reconciler.reconcile(prepared, recorded or segments), None
+        return self.speaker_reconciler.reconcile(
+            prepared, recorded or segments, asset_id=asset_id
+        ), None

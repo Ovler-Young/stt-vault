@@ -29,6 +29,7 @@ EXPECTED_API_ROUTES = [
     ("PUT", "/api/folders/{folder_id}"),
     ("DELETE", "/api/folders/{folder_id}"),
     ("GET", "/api/speakers"),
+    ("GET", "/api/speakers/threshold-calibration"),
     ("PUT", "/api/speakers/{speaker_id}"),
     ("DELETE", "/api/speakers/{speaker_id}"),
     ("POST", "/api/speakers/{target_speaker_id}/merge"),

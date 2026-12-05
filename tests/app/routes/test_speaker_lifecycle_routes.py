@@ -240,3 +240,54 @@ def test_asset_mutation_persistence_operations_raise_typed_missing_asset_errors(
             tmp_path / "media",
             tmp_path / "exports",
         )
+
+
+def test_user_labels_stay_pinned_and_teach_other_recordings(
+    route_client: tuple[TestClient, dict[str, str]],
+) -> None:
+    client, headers = route_client
+    settings = get_settings()
+    # Alice's saved centroid comes from many recordings on another microphone.
+    db.upsert_speaker(settings.stt_db_path, "alice", "Alice", [1.0, 0.0, 0.0], 100)
+    db.upsert_speaker(settings.stt_db_path, "bob", "Bob", [0.0, 1.0, 0.0], 3)
+    for asset_id, centroid in (("asset-1", [0.1, 1.0, 0.0]), ("asset-2", [0.12, 1.0, 0.02])):
+        db.create_asset(
+            settings.stt_db_path,
+            asset_id,
+            f"{asset_id}.wav",
+            "audio",
+            settings.media_dir / asset_id / f"{asset_id}.wav",
+        )
+        db.update_diarization_metadata(
+            settings.stt_db_path,
+            asset_id,
+            wav_path=settings.media_dir / asset_id / f"{asset_id}.wav",
+            duration=2.0,
+            diarization_stats={},
+            raw_segments=[],
+            merged_segments=[],
+            speaker_centroids={"SPEAKER_00": centroid},
+        )
+        db.upsert_transcript_chunk(
+            settings.stt_db_path,
+            asset_id,
+            0,
+            {"start": 0.0, "end": 2.0, "speaker": "SPEAKER_00", "text": "hello"},
+            attempts=1,
+        )
+
+    # On this microphone Alice sounds closest to Bob's centroid; the user corrects asset-1.
+    saved = client.post(
+        "/api/assets/asset-1/speakers/SPEAKER_00",
+        headers=headers,
+        json={"display_name": "Alice"},
+    )
+    client.post("/api/speakers/recompute", headers=headers)
+
+    first = db.list_transcript_chunks(settings.stt_db_path, "asset-1")[0]
+    second = db.list_transcript_chunks(settings.stt_db_path, "asset-2")[0]
+    assert saved.status_code == 200
+    assert (first["speaker_name"], first["speaker_similarity"]) == ("Alice", 1.0)
+    # Alice's running centroid barely moves, but her new exemplar recognizes the same voice.
+    assert second["speaker_name"] == "Alice"
+    assert [e["asset_id"] for e in db.list_speaker_exemplars(settings.stt_db_path)] == ["asset-1"]

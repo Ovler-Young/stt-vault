@@ -74,6 +74,10 @@ def merge_speakers(db_path: Path, source_speaker_id: str, target_speaker_id: str
             """,
             (json.dumps(merged_centroid), merged_count, timestamp, target_speaker_id),
         )
+        conn.execute(
+            "UPDATE speaker_exemplars SET speaker_id = ? WHERE speaker_id = ?",
+            (target_speaker_id, source_speaker_id),
+        )
         conn.execute("DELETE FROM speakers WHERE id = ?", (source_speaker_id,))
         conn.execute(
             """

@@ -1,3 +1,4 @@
+import math
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -6,8 +7,16 @@ from stt_vault.core.config import Settings
 from stt_vault.core.models.records import AssetRecord
 from stt_vault.persistence.assets.db_asset_records import get_asset
 from stt_vault.persistence.assets.db_speaker_assignments import relabel_asset_speakers
-from stt_vault.persistence.assets.db_speakers import find_speaker_by_display_name, list_speakers
-from stt_vault.processing.diarization import match_speakers
+from stt_vault.persistence.assets.db_speakers import (
+    find_speaker_by_display_name,
+    list_speaker_exemplars,
+    list_speakers,
+)
+from stt_vault.processing.diarization import (
+    confirmed_local_speakers,
+    cosine_similarity,
+    match_speakers,
+)
 
 
 def clean_display_name(display_name: str) -> str:
@@ -53,6 +62,7 @@ def count_local_speaker_segments(asset: AssetRecord, local_speaker: str) -> int:
 def recompute_asset_speaker_matches(settings: Settings, asset_ids: list[str]) -> list[str]:
     updated_asset_ids = []
     known_speakers = list_speakers(settings.stt_db_path)
+    exemplars = list_speaker_exemplars(settings.stt_db_path)
     for asset_id in dict.fromkeys(asset_ids):
         asset = get_asset(settings.stt_db_path, asset_id, include_event_history=False)
         if asset is None:
@@ -67,13 +77,78 @@ def recompute_asset_speaker_matches(settings: Settings, asset_ids: list[str]) ->
             centroids,
             known_speakers,
             settings.speaker_similarity_threshold,
+            exemplars=exemplars,
+            confirmed=confirmed_local_speakers(asset_id, centroids, exemplars),
         )
         relabel_asset_speakers(settings.stt_db_path, asset_id, matches)
         updated_asset_ids.append(asset_id)
     return updated_asset_ids
 
 
+def _precision_recall(
+    scores: list[tuple[float, bool]], threshold: float
+) -> tuple[float | None, float | None]:
+    predicted = [same for score, same in scores if score >= threshold]
+    positives = sum(same for _score, same in scores)
+    true_positives = sum(predicted)
+    precision = true_positives / len(predicted) if predicted else None
+    recall = true_positives / positives if positives else None
+    return precision, recall
+
+
+def calibrate_speaker_threshold(settings: Settings) -> dict[str, float | int | None]:
+    """Score every pair of confirmed exemplars from different recordings.
+
+    Pairs confirmed as the same speaker should clear the threshold and other pairs should not.
+    The suggestion is the threshold with the best F1 (ties go to the stricter threshold); it stays
+    ``None`` until there are confirmed pairs of both kinds.
+    """
+    exemplars = list_speaker_exemplars(settings.stt_db_path)
+    scores = [
+        (
+            cosine_similarity(left["centroid"], right["centroid"]),
+            left["speaker_id"] == right["speaker_id"],
+        )
+        for index, left in enumerate(exemplars)
+        for right in exemplars[index + 1 :]
+        if left["asset_id"] != right["asset_id"] and len(left["centroid"]) == len(right["centroid"])
+    ]
+    same_pairs = sum(same for _score, same in scores)
+    different_pairs = len(scores) - same_pairs
+
+    suggested: float | None = None
+    if same_pairs and different_pairs:
+        best_f1 = -1.0
+        for candidate in sorted({score for score, same in scores if same}):
+            precision, recall = _precision_recall(scores, candidate)
+            if precision is None or recall is None or precision + recall == 0:
+                continue
+            f1 = 2 * precision * recall / (precision + recall)
+            if f1 >= best_f1:
+                # Round down so the boundary pair still clears the reported threshold.
+                best_f1, suggested = f1, math.floor(candidate * 10_000) / 10_000
+
+    current_precision, current_recall = _precision_recall(
+        scores, settings.speaker_similarity_threshold
+    )
+    suggested_precision, suggested_recall = (
+        _precision_recall(scores, suggested) if suggested is not None else (None, None)
+    )
+    return {
+        "confirmed_exemplars": len(exemplars),
+        "same_speaker_pairs": same_pairs,
+        "different_speaker_pairs": different_pairs,
+        "current_threshold": settings.speaker_similarity_threshold,
+        "current_precision": current_precision,
+        "current_recall": current_recall,
+        "suggested_threshold": suggested,
+        "suggested_precision": suggested_precision,
+        "suggested_recall": suggested_recall,
+    }
+
+
 __all__ = [
+    "calibrate_speaker_threshold",
     "clean_display_name",
     "count_local_speaker_segments",
     "recompute_asset_speaker_matches",

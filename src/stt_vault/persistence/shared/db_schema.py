@@ -77,6 +77,15 @@ def initialize(db_path: Path) -> None:
                 updated_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS speaker_exemplars (
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                local_speaker TEXT NOT NULL,
+                speaker_id TEXT NOT NULL REFERENCES speakers(id) ON DELETE CASCADE,
+                centroid TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (asset_id, local_speaker)
+            );
+
             CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY,
                 asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
@@ -162,6 +171,8 @@ def initialize(db_path: Path) -> None:
                 ON transcript_chunks(asset_id, chunk_index);
             CREATE INDEX IF NOT EXISTS idx_visual_events_asset_index
                 ON asset_visual_events(asset_id, event_index);
+            CREATE INDEX IF NOT EXISTS idx_speaker_exemplars_speaker
+                ON speaker_exemplars(speaker_id);
             """
         )
         add_missing_columns(conn, "assets", ASSET_MIGRATION_COLUMNS)

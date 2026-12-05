@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from stt_vault.core.models.records import KnownSpeaker, SpeakerRecord
+from stt_vault.core.models.records import KnownSpeaker, SpeakerExemplar, SpeakerRecord
 
 from ..shared.db_connection import connect, decode_record, now, transaction
 
@@ -79,6 +79,48 @@ def upsert_speaker(
             """,
             (speaker_id, display_name, json.dumps(centroid), sample_count, timestamp, timestamp),
         )
+
+
+def upsert_speaker_exemplar(
+    db_path: Path,
+    speaker_id: str,
+    asset_id: str,
+    local_speaker: str,
+    centroid: list[float],
+) -> None:
+    """Record that a user confirmed ``local_speaker`` in ``asset_id`` as ``speaker_id``."""
+    with transaction(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO speaker_exemplars
+                (asset_id, local_speaker, speaker_id, centroid, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(asset_id, local_speaker) DO UPDATE SET
+                speaker_id = excluded.speaker_id,
+                centroid = excluded.centroid,
+                created_at = excluded.created_at
+            """,
+            (asset_id, local_speaker, speaker_id, json.dumps(centroid), now()),
+        )
+
+
+def list_speaker_exemplars(db_path: Path, asset_id: str | None = None) -> list[SpeakerExemplar]:
+    query = "SELECT speaker_id, asset_id, local_speaker, centroid FROM speaker_exemplars"
+    params: tuple[str, ...] = ()
+    if asset_id is not None:
+        query += " WHERE asset_id = ?"
+        params = (asset_id,)
+    with connect(db_path) as conn:
+        rows = conn.execute(query + " ORDER BY created_at, asset_id, local_speaker", params)
+        return [
+            {
+                "speaker_id": row["speaker_id"],
+                "asset_id": row["asset_id"],
+                "local_speaker": row["local_speaker"],
+                "centroid": [float(value) for value in json.loads(row["centroid"])],
+            }
+            for row in rows.fetchall()
+        ]
 
 
 def _known_speaker(record: dict[str, object] | None) -> KnownSpeaker:

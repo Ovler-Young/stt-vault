@@ -33,7 +33,7 @@ def test_transcription_stage_coordinates_storage_reconciliation_and_progress_eve
             return []
 
     class FakeSpeakerReconciler:
-        def reconcile(self, _prepared, segments):
+        def reconcile(self, _prepared, segments, **_kwargs):
             calls.append("reconcile")
             return segments
 
@@ -119,7 +119,7 @@ def test_transcription_stage_uses_normalized_diarization_audio(tmp_path: Path, s
             return []
 
     class FakeSpeakerReconciler:
-        def reconcile(self, _prepared, segments):
+        def reconcile(self, _prepared, segments, **_kwargs):
             return segments
 
     class FakeProgressEvents:

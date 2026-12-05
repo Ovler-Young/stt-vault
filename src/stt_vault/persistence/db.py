@@ -22,8 +22,10 @@ from .assets.db_speakers import (
     find_speaker_by_display_name,
     get_speaker,
     list_asset_ids_with_speaker_centroids,
+    list_speaker_exemplars,
     list_speakers,
     upsert_speaker,
+    upsert_speaker_exemplar,
 )
 from .assets.db_transcripts import (
     apply_ai_speaker_names,
@@ -95,6 +97,7 @@ __all__ = [
     "list_folder_tree",
     "list_folders",
     "list_jobs",
+    "list_speaker_exemplars",
     "list_speakers",
     "list_transcript_chunks",
     "list_transcript_chunks_from_conn",
@@ -126,5 +129,6 @@ __all__ = [
     "update_stage",
     "update_upload_offset",
     "upsert_speaker",
+    "upsert_speaker_exemplar",
     "upsert_transcript_chunk",
 ]

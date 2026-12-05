@@ -118,3 +118,34 @@ def test_speaker_rename_rejects_a_missing_post_mutation_row(
 
     assert response.status_code == 404
     assert response.json() == {"detail": "Speaker not found"}
+
+
+def test_threshold_calibration_scores_confirmed_voices_across_recordings(
+    route_client: tuple[TestClient, dict[str, str]],
+) -> None:
+    client, headers = route_client
+    settings = get_settings()
+
+    empty = client.get("/api/speakers/threshold-calibration", headers=headers)
+
+    db.upsert_speaker(settings.stt_db_path, "alice", "Alice", [1.0, 0.0], 1)
+    db.upsert_speaker(settings.stt_db_path, "bob", "Bob", [0.0, 1.0], 1)
+    for asset_id in ("asset-1", "asset-2", "asset-3"):
+        db.create_asset(settings.stt_db_path, asset_id, "a.wav", "audio", settings.media_dir)
+    db.upsert_speaker_exemplar(settings.stt_db_path, "alice", "asset-1", "SPEAKER_00", [1.0, 0.1])
+    db.upsert_speaker_exemplar(settings.stt_db_path, "alice", "asset-2", "SPEAKER_01", [1.0, 0.3])
+    db.upsert_speaker_exemplar(settings.stt_db_path, "bob", "asset-3", "SPEAKER_00", [0.6, 1.0])
+    db.upsert_speaker_exemplar(settings.stt_db_path, "bob", "asset-1", "SPEAKER_01", [0.5, 1.0])
+
+    calibrated = client.get("/api/speakers/threshold-calibration", headers=headers)
+
+    assert empty.status_code == 200
+    assert empty.json()["confirmed_exemplars"] == 0
+    assert empty.json()["suggested_threshold"] is None
+    body = calibrated.json()
+    assert calibrated.status_code == 200
+    assert (body["same_speaker_pairs"], body["different_speaker_pairs"]) == (2, 3)
+    assert body["current_threshold"] == settings.speaker_similarity_threshold
+    assert body["suggested_precision"] == 1.0
+    assert body["suggested_recall"] == 1.0
+    assert 0.78 < body["suggested_threshold"] <= 0.99

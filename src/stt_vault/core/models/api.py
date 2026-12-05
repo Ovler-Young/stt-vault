@@ -93,6 +93,20 @@ class SpeakerRecomputeResponse(ApiRecord):
     assets: int
 
 
+class SpeakerThresholdCalibrationResponse(ApiRecord):
+    """How well SPEAKER_SIMILARITY_THRESHOLD separates user-confirmed voices across recordings."""
+
+    confirmed_exemplars: int
+    same_speaker_pairs: int
+    different_speaker_pairs: int
+    current_threshold: float
+    current_precision: float | None
+    current_recall: float | None
+    suggested_threshold: float | None
+    suggested_precision: float | None
+    suggested_recall: float | None
+
+
 class AssetRetryResponse(ApiRecord):
     status: Literal["queued"]
 

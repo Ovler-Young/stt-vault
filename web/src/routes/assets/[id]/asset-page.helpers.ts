@@ -29,6 +29,62 @@ export function segmentMediaEnd(
     : segment.end;
 }
 
+/** A run of consecutive segments from one displayed speaker. */
+export type SpeakerTurn = TranscriptSegment & {
+  /** Original segments in order; each keeps its own time for click-to-seek. */
+  parts: TranscriptSegment[];
+};
+
+const CJK = /[　-〿㐀-鿿＀-￯]/;
+
+function speakerLabel(segment: TranscriptSegment) {
+  return segment.speaker_name || segment.speaker;
+}
+
+/** Join CJK text directly and everything else with a single space. */
+export function textSeparator(left: string, right: string) {
+  const a = left.trimEnd();
+  const b = right.trimStart();
+  return a && b && CJK.test(a.slice(-1)) && CJK.test(b[0]) ? "" : " ";
+}
+
+/**
+ * Merge consecutive same-speaker segments into one turn spanning the first
+ * start to the last end. Blank segments are skipped so they do not split a turn.
+ */
+export function mergeSpeakerTurns(
+  segments: TranscriptSegment[],
+): SpeakerTurn[] {
+  const groups: TranscriptSegment[][] = [];
+  for (const segment of segments) {
+    if (!segment.text.trim()) continue;
+    const group = groups[groups.length - 1];
+    if (group && speakerLabel(group[0]) === speakerLabel(segment)) {
+      group.push(segment);
+    } else {
+      groups.push([segment]);
+    }
+  }
+  return groups.map((parts) => {
+    const first = parts[0];
+    const last = parts[parts.length - 1];
+    let text = "";
+    for (const part of parts) {
+      const piece = part.text.trim();
+      text += (text ? textSeparator(text, piece) : "") + piece;
+    }
+    return {
+      ...first,
+      end: last.end,
+      ...(first.chunk_end !== undefined
+        ? { chunk_end: last.chunk_end ?? last.end }
+        : {}),
+      text,
+      parts,
+    };
+  });
+}
+
 export function activeTranscriptSegmentIndex(
   segments: TranscriptSegment[],
   time: number,

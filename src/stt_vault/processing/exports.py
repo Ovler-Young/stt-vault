@@ -4,6 +4,8 @@ from pathlib import Path
 
 from stt_vault.core.models.records import ExportPaths, SpeakerSegment, TranscriptSegment
 
+from .speaker_turns import group_speaker_turns, merge_speaker_turns, speaker_label, text_separator
+
 
 def write_exports(
     export_dir: Path,
@@ -86,14 +88,10 @@ def to_srt(segments: list[TranscriptSegment]) -> str:
 
 
 def to_ai_text(segments: list[TranscriptSegment]) -> str:
-    blocks = []
-    for segment in segments:
-        speaker = segment.get("speaker_name") or segment["speaker"]
-        text = segment["text"].strip()
-        if not text:
-            continue
-        blocks.append(f"[{format_vtt_time(segment['start'])}] {speaker}:\n{text}")
-
+    blocks = [
+        f"[{format_vtt_time(turn['start'])}] {speaker_label(turn)}:\n{turn['text']}"
+        for turn in merge_speaker_turns(segments)
+    ]
     return "\n\n".join(blocks) + "\n"
 
 
@@ -113,15 +111,21 @@ def to_vtt(segments: list[TranscriptSegment]) -> str:
 
 def to_hyperaudio_html(filename: str, segments: list[TranscriptSegment]) -> str:
     body = []
-    for segment in segments:
-        speaker = html.escape(segment.get("speaker_name") or segment["speaker"])
-        text = html.escape(segment["text"])
-        start_ms = int(float(segment["start"]) * 1000)
-        duration_ms = int((float(segment["end"]) - float(segment["start"])) * 1000)
-        body.append(
-            f'<p><span class="speaker" data-m="{start_ms}" data-d="0">{speaker}: </span>'
-            f'<span data-m="{start_ms}" data-d="{duration_ms}">{text}</span></p>'
-        )
+    for turn in group_speaker_turns(segments):
+        speaker = html.escape(speaker_label(turn[0]))
+        start_ms = int(float(turn[0]["start"]) * 1000)
+        parts = [f'<span class="speaker" data-m="{start_ms}" data-d="0">{speaker}: </span>']
+        for index, segment in enumerate(turn):
+            text = segment["text"].strip()
+            segment_start_ms = int(float(segment["start"]) * 1000)
+            duration_ms = int((float(segment["end"]) - float(segment["start"])) * 1000)
+            parts.append(
+                f'<span data-m="{segment_start_ms}" data-d="{duration_ms}">'
+                f"{html.escape(text)}</span>"
+            )
+            if index + 1 < len(turn):
+                parts.append(text_separator(text, turn[index + 1]["text"].strip()))
+        body.append(f"<p>{''.join(parts)}</p>")
     return "\n".join(
         [
             "<!doctype html>",

@@ -77,7 +77,7 @@ describe("asset page shell boundary", () => {
 
     try {
       const transcriptButton = target.querySelector<HTMLButtonElement>(
-        '[data-segment-index="0"]',
+        '[data-segment-index="0"] .part',
       );
       const media = target.querySelector("video");
       const detectButton = Array.from(target.querySelectorAll("button")).find(

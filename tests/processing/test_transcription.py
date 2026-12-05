@@ -223,16 +223,18 @@ def test_transcript_chunks_require_the_current_request_plan() -> None:
     )
 
 
-def test_ai_text_keeps_each_transcription_request_separate() -> None:
+def test_ai_text_merges_consecutive_transcription_requests_from_one_speaker() -> None:
     text = to_ai_text(
         [
             {"start": 0.0, "end": 10.0, "speaker": "SPEAKER_01", "text": "First turn."},
             {"start": 10.0, "end": 20.0, "speaker": "SPEAKER_01", "text": "Second turn."},
+            {"start": 20.0, "end": 30.0, "speaker": "SPEAKER_02", "text": "Reply."},
         ]
     )
 
     assert text == (
-        "[00:00:00.000] SPEAKER_01:\nFirst turn.\n\n[00:00:10.000] SPEAKER_01:\nSecond turn.\n"
+        "[00:00:00.000] SPEAKER_01:\nFirst turn. Second turn.\n\n"
+        "[00:00:20.000] SPEAKER_02:\nReply.\n"
     )
 
 

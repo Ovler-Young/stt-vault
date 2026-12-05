@@ -71,7 +71,7 @@ describe("asset page transcript playback", () => {
 
     const media = target.querySelector<HTMLAudioElement>("audio");
     const transcriptButton = target.querySelector<HTMLButtonElement>(
-      '[data-segment-index="0"]',
+      '[data-segment-index="0"] .part',
     );
     const play = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(media, "play", { configurable: true, value: play });

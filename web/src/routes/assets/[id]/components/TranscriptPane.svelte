@@ -3,8 +3,11 @@
   import { formatTime } from "$lib/formatting/date-time";
   import {
     activeTranscriptSegmentIndex,
+    mergeSpeakerTurns,
     segmentMediaEnd,
     segmentMediaStart,
+    textSeparator,
+    type SpeakerTurn,
   } from "../asset-page.helpers";
 
   export let segments: TranscriptSegment[] = [];
@@ -18,13 +21,14 @@
   let transcriptEl: HTMLElement | null = null;
   let lastScrolledTranscriptIndex = -1;
 
-  $: activeSegmentIndex = activeTranscriptSegmentIndex(segments, currentTime);
+  $: turns = mergeSpeakerTurns(segments);
+  $: activeSegmentIndex = activeTranscriptSegmentIndex(turns, currentTime);
   $: scrollActiveTranscriptIntoView(activeSegmentIndex);
 
-  function isActive(segment: TranscriptSegment) {
+  function isActive(turn: SpeakerTurn) {
     return (
-      currentTime >= segmentMediaStart(segment) &&
-      currentTime < segmentMediaEnd(segment)
+      currentTime >= segmentMediaStart(turn) &&
+      currentTime < segmentMediaEnd(turn)
     );
   }
 
@@ -51,24 +55,36 @@
 </script>
 
 <article class="transcript" bind:this={transcriptEl}>
-  {#if segments.length}
-    {#each segments as segment, index}
-      <button
+  {#if turns.length}
+    {#each turns as turn, index}
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class="turn"
         data-segment-index={index}
-        class:active={isActive(segment)}
-        on:click={() => onSeek(segment)}
-        on:contextmenu={(event) => onEditSpeaker(event, segment)}
+        class:active={isActive(turn)}
+        on:contextmenu={(event) => onEditSpeaker(event, turn)}
       >
-        <span class="row-head">
-          <strong>{segment.speaker_name ?? segment.speaker}</strong>
+        <button class="row-head" on:click={() => onSeek(turn.parts[0])}>
+          <strong>{turn.speaker_name ?? turn.speaker}</strong>
           <small
-            >{formatTime(segmentMediaStart(segment))} - {formatTime(
-              segmentMediaEnd(segment),
+            >{formatTime(segmentMediaStart(turn))} - {formatTime(
+              segmentMediaEnd(turn),
             )}</small
           >
-        </span>
-        <span class="text">{segment.text}</span>
-      </button>
+        </button>
+        <p class="text">
+          {#each turn.parts as part, partIndex}
+            {#if partIndex > 0}{textSeparator(
+                turn.parts[partIndex - 1].text,
+                part.text,
+              )}{/if}<button
+              class="part"
+              title={formatTime(segmentMediaStart(part))}
+              on:click={() => onSeek(part)}>{part.text.trim()}</button
+            >
+          {/each}
+        </p>
+      </div>
     {/each}
   {:else}
     <p class="muted">Completed chunks will appear here during processing.</p>
@@ -90,17 +106,16 @@
     padding-right: 4px;
   }
 
-  .transcript button {
+  .turn {
     display: grid;
     gap: 3px;
-    width: 100%;
     padding: 6px 8px;
-    text-align: left;
+    border: 1px solid var(--color-border-strong);
     border-radius: 6px;
     background: var(--color-surface-strong);
   }
 
-  .transcript button.active {
+  .turn.active {
     border-color: var(--color-accent);
     background: var(--color-accent-surface);
   }
@@ -110,7 +125,13 @@
     justify-content: space-between;
     gap: 8px;
     align-items: baseline;
+    width: 100%;
     min-width: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    text-align: left;
   }
 
   .row-head strong {
@@ -132,8 +153,23 @@
   }
 
   .text {
+    margin: 0;
     line-height: 1.35;
     font-size: 13px;
+  }
+
+  /* Text pieces seek to their own time; only clicks need this precision. */
+  .part {
+    display: inline;
+    padding: 0;
+    border: 0;
+    border-radius: 3px;
+    background: none;
+    text-align: left;
+  }
+
+  .part:hover {
+    background: var(--color-accent-surface);
   }
 
   .muted {

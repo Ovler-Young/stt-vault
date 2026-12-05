@@ -96,6 +96,35 @@ def _precision_recall(
     return precision, recall
 
 
+def _best_f1_threshold(scores: list[tuple[float, bool]], same_pairs: int) -> float:
+    """Return the same-speaker score whose threshold has the best F1, preferring the stricter one.
+
+    One pass over the scores from highest to lowest: at each distinct score, everything seen so far
+    is what that threshold accepts.
+    """
+    ordered = sorted(scores, key=lambda item: item[0], reverse=True)
+    best_f1 = -1.0
+    best_threshold = ordered[0][0]
+    accepted = true_positives = 0
+    index = 0
+    while index < len(ordered):
+        threshold = ordered[index][0]
+        has_same_pair = False
+        while index < len(ordered) and ordered[index][0] == threshold:
+            accepted += 1
+            true_positives += ordered[index][1]
+            has_same_pair = has_same_pair or ordered[index][1]
+            index += 1
+        if not has_same_pair:
+            continue
+        precision = true_positives / accepted
+        recall = true_positives / same_pairs
+        f1 = 2 * precision * recall / (precision + recall)
+        if f1 > best_f1:
+            best_f1, best_threshold = f1, threshold
+    return best_threshold
+
+
 def calibrate_speaker_threshold(settings: Settings) -> dict[str, float | int | None]:
     """Score every pair of confirmed exemplars from different recordings.
 
@@ -118,15 +147,9 @@ def calibrate_speaker_threshold(settings: Settings) -> dict[str, float | int | N
 
     suggested: float | None = None
     if same_pairs and different_pairs:
-        best_f1 = -1.0
-        for candidate in sorted({score for score, same in scores if same}):
-            precision, recall = _precision_recall(scores, candidate)
-            if precision is None or recall is None or precision + recall == 0:
-                continue
-            f1 = 2 * precision * recall / (precision + recall)
-            if f1 >= best_f1:
-                # Round down so the boundary pair still clears the reported threshold.
-                best_f1, suggested = f1, math.floor(candidate * 10_000) / 10_000
+        candidate = _best_f1_threshold(scores, same_pairs)
+        # Round down so the boundary pair still clears the reported threshold.
+        suggested = math.floor(candidate * 10_000) / 10_000
 
     current_precision, current_recall = _precision_recall(
         scores, settings.speaker_similarity_threshold

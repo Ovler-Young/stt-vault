@@ -7,8 +7,9 @@ clusterer everywhere, with a 30-speaker search window and chunking to stay withi
 Senko's ``SpectralCluster.get_spec_embs`` runs ``np.linalg.eigh`` on the full N x N Laplacian,
 but only the smallest ``max_num_spks + 1`` eigenpairs are ever read: the eigengap search looks at
 those eigenvalues and the clustering embedding keeps at most ``max_num_spks`` eigenvectors.
-LAPACK's subset driver returns exactly those eigenpairs, so the speaker count and labels stay the
-same while the step that dominates clustering time for long recordings gets several times faster.
+LAPACK's subset driver returns exactly those eigenpairs, so for any graph that is not degenerate
+the speaker count and labels stay the same while the step that dominates clustering time for long
+recordings gets several times faster.
 A degenerate graph whose speaker count is decided by rounding noise is handed back to Senko.
 """
 
@@ -37,7 +38,16 @@ type FullSolver = Callable[[np.ndarray, int | None], SpectralEmbeddings]
 # Relative size below which the largest eigengap is rounding noise. That happens only when every
 # inspected eigenvalue is numerically zero (more disconnected graph components than the speaker
 # limit); Senko's pick is then decided by LAPACK rounding, so defer to its own solver to keep it.
+# Senko's Laplacian is float32, whose "zero" eigenvalues sit near 1e-7, so the floor scales with
+# the precision the solver runs in.
 _DEGENERATE_GAP_RTOL = 1e-9
+_DEGENERATE_GAP_EPS_FACTOR = 100
+
+
+def _degenerate_gap_tolerance(laplacian: np.ndarray) -> float:
+    scale = max(1.0, float(np.abs(np.diag(laplacian)).max(initial=0.0)))
+    eps = float(np.finfo(np.result_type(laplacian.dtype, np.float32)).eps)
+    return max(_DEGENERATE_GAP_RTOL, _DEGENERATE_GAP_EPS_FACTOR * eps) * scale
 
 
 def partial_spectral_embeddings(
@@ -66,9 +76,8 @@ def partial_spectral_embeddings(
         lambda_gap_list = spectral_cluster.getEigenGaps(
             lambdas[spectral_cluster.min_num_spks - 1 : spectral_cluster.max_num_spks + 1]
         )
-        scale = max(1.0, float(np.abs(np.diag(laplacian)).max(initial=0.0)))
         if full_solver is not None and max(lambda_gap_list, default=0.0) <= (
-            _DEGENERATE_GAP_RTOL * scale
+            _degenerate_gap_tolerance(laplacian)
         ):
             return full_solver(laplacian, k_oracle)
         num_of_spk = int(np.argmax(lambda_gap_list)) + spectral_cluster.min_num_spks

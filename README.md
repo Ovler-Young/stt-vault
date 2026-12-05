@@ -6,7 +6,7 @@ STT Vault combines:
 
 - Senko speaker diarization
 - OpenAI audio transcription
-- Persistent speaker identity matching by centroid similarity
+- Persistent speaker identity matching by centroid similarity, anchored by the speakers you confirm
 - A single-port web UI and API
 - Export formats for JSON, Whisper-like JSON, AI-readable text, SRT, VTT, RTTM, and Hyperaudio-style HTML
 
@@ -154,4 +154,4 @@ backend test suite are the configured backend quality checks.
 
 ## Notes
 
-Senko remains an external dependency managed by `DiarizerManager`. The worker keeps one warm `Diarizer` instance per process and invokes Senko through its supported `diarize` API.
+Senko remains an external dependency managed by `DiarizerManager`. The worker keeps one warm `Diarizer` instance per process and calls its `diarize` API. After construction, STT Vault replaces some Senko internals on that instance: when Senko uses Silero VAD it swaps in Silero's sequence model split across cores, on CPU it freezes the CAM++ embedding model with TorchScript, and on every device it uses a partial eigensolver and routes every recording length to spectral clustering, chunked to stay within `CLUSTERING_MAX_MEMORY_MB`. Each replacement checks for the Senko attributes it needs and keeps Senko's own behavior if they are missing, so upgrade the pinned Senko revision with care.

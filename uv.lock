@@ -1472,6 +1472,7 @@ dependencies = [
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12' or (extra == 'extra-9-stt-vault-cpu' and extra == 'extra-9-stt-vault-gpu')" },
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12' or (extra == 'extra-9-stt-vault-cpu' and extra == 'extra-9-stt-vault-gpu')" },
     { name = "senko" },
+    { name = "silero-vad", marker = "sys_platform != 'darwin' or (extra == 'extra-9-stt-vault-cpu' and extra == 'extra-9-stt-vault-gpu')" },
     { name = "uvicorn", extra = ["standard"] },
 ]
 
@@ -1504,6 +1505,7 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.14.0" },
     { name = "scipy", specifier = ">=1.11" },
     { name = "senko", git = "https://github.com/narcotic-sh/senko.git?rev=1bcb09041bfa170b4a5a4b0af92f66eff76204d5" },
+    { name = "silero-vad", marker = "sys_platform != 'darwin'", specifier = ">=6.3" },
     { name = "torch", marker = "extra == 'cpu'", specifier = "==2.8.0", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "stt-vault", extra = "cpu" } },
     { name = "torch", marker = "extra == 'gpu'", specifier = "==2.8.0", index = "https://pypi.org/simple", conflict = { package = "stt-vault", extra = "gpu" } },
     { name = "torchaudio", marker = "extra == 'cpu'", specifier = "==2.8.0", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "stt-vault", extra = "cpu" } },

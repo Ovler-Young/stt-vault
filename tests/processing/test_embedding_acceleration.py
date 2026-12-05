@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from stt_vault.processing.diarization.embeddings import (
+    GuardedEmbeddingModel,
     cpu_supports_native_bf16,
     optimize_cpu_embedding_model,
 )
@@ -66,7 +67,8 @@ def test_fp32_optimization_matches_eager_for_senko_batch_shapes(batch: int, fram
     diarizer = SimpleNamespace(device="cpu", embeddings_model=model)
 
     assert optimize_cpu_embedding_model(diarizer, use_bf16=False)
-    assert isinstance(diarizer.embeddings_model, torch.jit.ScriptModule)
+    assert isinstance(diarizer.embeddings_model, GuardedEmbeddingModel)
+    assert isinstance(diarizer.embeddings_model.optimized, torch.jit.ScriptModule)
 
     features = torch.randn(batch, frames, 80)
     with torch.no_grad():
@@ -88,6 +90,42 @@ def test_bf16_optimization_returns_close_fp32_embeddings() -> None:
     assert optimized.dtype == torch.float32
     similarity = torch.nn.functional.cosine_similarity(optimized, expected)
     assert similarity.min() > 0.99
+
+
+def test_short_batches_use_the_eager_pooling_branch() -> None:
+    torch = pytest.importorskip("torch")
+
+    class SingleFramePooling(torch.nn.Module):
+        """Mirror of CAM++'s statistics pooling, which special-cases a single frame."""
+
+        def forward(self, features: torch.Tensor) -> torch.Tensor:
+            x = features.permute(0, 2, 1)
+            mean = x.mean(-1)
+            std = x.std(-1) if x.size(-1) > 1 else torch.zeros_like(mean) + 1e-5
+            return torch.cat([mean, std], dim=-1)
+
+    model = SingleFramePooling().eval()
+    diarizer = SimpleNamespace(device="cpu", embeddings_model=model)
+    assert optimize_cpu_embedding_model(diarizer, use_bf16=False)
+
+    with torch.no_grad():
+        for frames in (1, 2, 150):
+            features = torch.randn(4, frames, 80)
+            embeddings = diarizer.embeddings_model(features)
+            assert torch.isfinite(embeddings).all()
+            torch.testing.assert_close(embeddings, model(features), atol=1e-5, rtol=1e-5)
+
+
+def test_non_finite_optimized_output_falls_back_to_eager() -> None:
+    torch = pytest.importorskip("torch")
+    features = torch.randn(2, 150, 80)
+    expected = torch.ones(2, 16)
+    model = GuardedEmbeddingModel(
+        optimized=lambda batch: torch.full((batch.shape[0], 16), float("nan")),
+        eager=lambda batch: expected,
+    )
+
+    assert model(features) is expected
 
 
 def test_scripted_models_are_left_alone() -> None:

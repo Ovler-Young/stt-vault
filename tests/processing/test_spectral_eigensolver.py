@@ -76,13 +76,22 @@ def test_partial_eigensolver_matches_full_eigh(
     assert cluster.full_calls == 1
     assert actual_count == expected_count
     assert actual_emb.shape == expected_emb.shape
+
+    # Senko's float32 Laplacians must not trip the degenerate-graph fallback either.
+    _, float32_count = partial_spectral_embeddings(
+        cluster, laplacian.astype(np.float32), full_solver=cluster.get_spec_embs
+    )
+    assert cluster.full_calls == 1
+    assert float32_count == expected_count
     # Eigenvectors are unique only up to sign/rotation within a shared eigenspace; compare spans.
     np.testing.assert_allclose(_projector(actual_emb), _projector(expected_emb), atol=1e-6, rtol=0)
 
 
-def test_degenerate_graph_defers_to_senko_solver() -> None:
+# Senko builds the Laplacian from float32 embeddings, where "zero" eigenvalues sit near 1e-7.
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_degenerate_graph_defers_to_senko_solver(dtype: type[np.floating]) -> None:
     # 20 isolated speakers leave more zero eigenvalues than the 15-speaker limit inspects.
-    laplacian = _pruned_laplacian(400, 20, 0.05, 3)
+    laplacian = _pruned_laplacian(400, 20, 0.05, 3).astype(dtype)
     cluster = SenkoLikeSpectralCluster()
 
     expected_emb, expected_count = cluster.get_spec_embs(laplacian.copy())

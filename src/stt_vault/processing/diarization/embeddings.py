@@ -4,6 +4,9 @@ On CPU, Senko runs CAM++ as an eager PyTorch module. Tracing and freezing it let
 batch norms and fuse operators, which keeps outputs within ~1e-5 of eager. On CPUs with native
 bf16 instructions (AMX or AVX512-BF16) the model additionally runs under bf16 autocast, which
 roughly halves embedding time; elsewhere bf16 is emulated and slower, so it stays in fp32.
+
+Tracing records one branch of CAM++'s statistics pooling, which special-cases inputs of a single
+frame, so very short batches and any non-finite result fall back to the eager module.
 """
 
 import logging
@@ -14,6 +17,8 @@ logger = logging.getLogger(__name__)
 _FEATURE_DIM = 80  # Senko's CAM++ consumes 80-bin fbank frames
 _EXAMPLE_SHAPE = (64, 150, _FEATURE_DIM)  # Senko batches 64 windows of 1.5 s (150 frames)
 _NATIVE_BF16_FLAGS = frozenset({"amx_bf16", "avx512_bf16"})
+# Below this many frames the traced pooling branch can divide by zero; eager handles it.
+_MIN_TRACED_FRAMES = 3
 
 
 def cpu_supports_native_bf16(cpuinfo_path: Path = Path("/proc/cpuinfo")) -> bool:
@@ -59,7 +64,7 @@ def optimize_cpu_embedding_model(diarizer: object, *, use_bf16: bool | None = No
         )
         return False
 
-    diarizer.embeddings_model = optimized
+    diarizer.embeddings_model = GuardedEmbeddingModel(optimized, model)
     logger.info(
         "Using frozen TorchScript CAM++ embedding model",
         extra={
@@ -99,6 +104,23 @@ def warm_accelerator_embedding_model(diarizer: object, *, batches: int = 4) -> N
             model(torch.randn(80, 148, _FEATURE_DIM, device=diarizer.torch_device))
 
 
+class GuardedEmbeddingModel:
+    """Run the optimized CAM++ module, using the eager one where tracing is not valid."""
+
+    def __init__(self, optimized: object, eager: object) -> None:
+        self.optimized = optimized
+        self.eager = eager
+
+    def __call__(self, features):  # noqa: ANN001, ANN204 - torch tensors, imported lazily
+        import torch
+
+        if features.shape[-2] >= _MIN_TRACED_FRAMES:
+            embeddings = self.optimized(features)
+            if bool(torch.isfinite(embeddings).all()):
+                return embeddings
+        return self.eager(features)
+
+
 def _bf16_autocast_module(model: object) -> object:
     import torch
 
@@ -115,6 +137,7 @@ def _bf16_autocast_module(model: object) -> object:
 
 
 __all__ = [
+    "GuardedEmbeddingModel",
     "cpu_supports_native_bf16",
     "optimize_cpu_embedding_model",
     "warm_accelerator_embedding_model",

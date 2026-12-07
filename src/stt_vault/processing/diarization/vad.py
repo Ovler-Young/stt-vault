@@ -20,6 +20,10 @@ DEFAULT_MAX_FRAMES = 512
 PARALLEL_CHUNK_SECONDS = 300
 WARMUP_SECONDS = 10
 MAX_VAD_WORKERS = 8
+DEFAULT_VAD_THRESHOLD = 0.45
+DEFAULT_MIN_SPEECH_DURATION_MS = 250
+DEFAULT_MIN_SILENCE_DURATION_MS = 400
+DEFAULT_SPEECH_PAD_MS = 80
 
 _STATE_SHAPE = (1, 1, 128)
 
@@ -118,12 +122,12 @@ class SequenceVadSession:
 def speech_timestamps_from_probs(
     speech_probs: Sequence[float] | np.ndarray,
     *,
-    threshold: float = 0.55,
+    threshold: float = DEFAULT_VAD_THRESHOLD,
     sampling_rate: int = SAMPLE_RATE,
-    min_speech_duration_ms: int = 250,
+    min_speech_duration_ms: int = DEFAULT_MIN_SPEECH_DURATION_MS,
     max_speech_duration_s: float = float("inf"),
-    min_silence_duration_ms: int = 100,
-    speech_pad_ms: int = 30,
+    min_silence_duration_ms: int = DEFAULT_MIN_SILENCE_DURATION_MS,
+    speech_pad_ms: int = DEFAULT_SPEECH_PAD_MS,
     audio_length_samples: int | None = None,
     neg_threshold: float | None = None,
     min_silence_at_max_speech: int = 98,
@@ -327,10 +331,10 @@ class SileroOnnxVad:
         speech_timestamps = self.parallel_vad(
             samples,
             self.model,
-            threshold=0.55,
-            min_speech_duration_ms=250,
-            min_silence_duration_ms=100,
-            speech_pad_ms=30,
+            threshold=DEFAULT_VAD_THRESHOLD,
+            min_speech_duration_ms=DEFAULT_MIN_SPEECH_DURATION_MS,
+            min_silence_duration_ms=DEFAULT_MIN_SILENCE_DURATION_MS,
+            speech_pad_ms=DEFAULT_SPEECH_PAD_MS,
         )
         return [
             (float(ts["start"]) / SAMPLE_RATE, float(ts["end"]) / SAMPLE_RATE)
@@ -341,6 +345,10 @@ class SileroOnnxVad:
 __all__ = [
     "CONTEXT_SAMPLES",
     "DEFAULT_MAX_FRAMES",
+    "DEFAULT_MIN_SILENCE_DURATION_MS",
+    "DEFAULT_MIN_SPEECH_DURATION_MS",
+    "DEFAULT_SPEECH_PAD_MS",
+    "DEFAULT_VAD_THRESHOLD",
     "FRAME_SAMPLES",
     "MAX_VAD_WORKERS",
     "PARALLEL_CHUNK_SECONDS",

@@ -144,8 +144,8 @@ def detect_slide_changes(
         # Keyframe-only decoding gains nothing from frame threads.
         decoder_options = ["-threads", "1", "-skip_frame", "nokey"]
     else:
-        # Full decoding keeps ffmpeg's automatic decoder thread count.
-        decoder_options = ["-skip_frame", "nonref"]
+        # Reference frames keep slide timing; ffmpeg picks the decoder thread count.
+        decoder_options = ["-skip_frame", "noref"]
     command = [
         "ffmpeg",
         "-hide_banner",

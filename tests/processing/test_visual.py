@@ -174,7 +174,7 @@ def test_slide_detection_uses_keyframe_skipping_when_keyframes_are_dense() -> No
     assert {"-an", "-sn", "-dn"}.issubset(cmd)
 
 
-def test_slide_detection_falls_back_to_nonref_when_keyframes_are_sparse() -> None:
+def test_slide_detection_falls_back_to_noref_when_keyframes_are_sparse() -> None:
     commands: list[list[str]] = []
 
     def probe_runner(command: list[str]) -> subprocess.CompletedProcess[str]:
@@ -191,7 +191,7 @@ def test_slide_detection_falls_back_to_nonref_when_keyframes_are_sparse() -> Non
         probe_runner=probe_runner,
     )
 
-    assert commands[0][commands[0].index("-skip_frame") + 1] == "nonref"
+    assert commands[0][commands[0].index("-skip_frame") + 1] == "noref"
     assert "-threads" not in commands[0]
 
 

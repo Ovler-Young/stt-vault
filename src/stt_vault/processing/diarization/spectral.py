@@ -298,21 +298,26 @@ def kmeans_plus_plus(
             min_dists = dists[np.arange(n_samples), labels]
 
             new_centers = np.empty_like(centers)
+            # Empty clusters are re-seeded at the farthest points, marked used in a scratch copy
+            # so ``min_dists`` keeps matching ``labels`` for the inertia that ranks restarts.
+            reseed_dists: np.ndarray | None = None
             for j in range(k):
                 members = labels == j
                 if np.any(members):
                     new_centers[j] = x[members].mean(axis=0)
                 else:
-                    farthest = int(np.argmax(min_dists))
+                    if reseed_dists is None:
+                        reseed_dists = min_dists.copy()
+                    farthest = int(np.argmax(reseed_dists))
                     new_centers[j] = x[farthest]
-                    min_dists[farthest] = -1.0
+                    reseed_dists[farthest] = -1.0
 
             shift = float(np.sum((new_centers - centers) ** 2))
             centers = new_centers
             if shift <= tol_scaled:
                 break
 
-        inertia = float(np.sum(np.maximum(min_dists, 0.0)))
+        inertia = float(np.sum(min_dists))
         if inertia < best_inertia:
             best_inertia = inertia
             best_labels = labels.copy()

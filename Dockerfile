@@ -62,11 +62,11 @@ RUN curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -o 
         --enable-protocol=file,pipe \
         --enable-zlib \
         --enable-libdav1d \
-        --enable-demuxer=mov,matroska,wav,mp3,ogg,flac,aac,mpegts,avi,flv,asf,amr,caf,aiff,m4v,h264,hevc,image2 \
+        --enable-demuxer=mov,matroska,wav,mp3,ogg,flac,aac,mpegts,mpegps,avi,flv,asf,amr,caf,aiff,ac3,eac3,dts,wv,ape,m4v,h264,hevc,image2 \
         --enable-muxer=wav,mp4,ipod,mov,rawvideo,image2,mjpeg \
-        --enable-decoder=aac,aac_latm,mp3,mp3float,mp2,flac,opus,vorbis,alac,ac3,eac3,wmav1,wmav2,amrnb,amrwb,speex,dca,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_u8,pcm_f32le,pcm_f64le,pcm_alaw,pcm_mulaw,adpcm_ms,adpcm_ima_wav,h264,hevc,vp8,vp9,libdav1d,mpeg4,mpeg2video,mjpeg,png,webp,rawvideo \
+        --enable-decoder=aac,aac_latm,mp3,mp3float,mp2,flac,opus,vorbis,alac,ac3,eac3,wmav1,wmav2,wmapro,wmalossless,wavpack,ape,amrnb,amrwb,speex,dca,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_u8,pcm_f32le,pcm_f64le,pcm_alaw,pcm_mulaw,adpcm_ms,adpcm_ima_wav,h264,hevc,vp8,vp9,libdav1d,mpeg4,mpeg1video,mpeg2video,vc1,wmv1,wmv2,wmv3,prores,theora,mjpeg,png,webp,rawvideo \
         --enable-encoder=aac,pcm_s16le,mjpeg,rawvideo \
-        --enable-parser=aac,aac_latm,h264,hevc,vp8,vp9,av1,mpegaudio,opus,vorbis,flac,ac3,mjpeg,mpeg4video,mpegvideo \
+        --enable-parser=aac,aac_latm,h264,hevc,vp3,vp8,vp9,av1,vc1,mpegaudio,opus,vorbis,flac,ac3,dca,mjpeg,mpeg4video,mpegvideo \
         --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,null \
         --enable-filter=abuffer,abuffersink,buffer,buffersink,aresample,aformat,anull,amix,scale,fps,pad,format,null,copy,acopy,trim,atrim,setpts,asetpts,anullsrc,fifo,afifo \
         --extra-cflags="-O2" \
@@ -300,7 +300,7 @@ COPY --from=backend-deps-cpu /opt/site-packages /usr/local/lib/python3.12/site-p
 COPY README.md /app/README.md
 COPY src /app/src
 COPY --from=frontend /app/web/build /app/src/stt_vault/static
-RUN ["python", "-c", "import subprocess, fastapi, uvicorn, pydantic_settings, openai, numpy, onnxruntime, jwt, multipart, stt_vault.core.app; subprocess.run(['ffmpeg', '-version'], check=True, stdout=subprocess.DEVNULL); subprocess.run(['ffprobe', '-version'], check=True, stdout=subprocess.DEVNULL); print('cpu image ok')"]
+RUN --mount=type=bind,source=docker/image_smoke_test.py,target=/tmp/image_smoke_test.py ["python", "/tmp/image_smoke_test.py"]
 EXPOSE 8080
 CMD ["python", "-m", "stt_vault.core.app"]
 
@@ -332,7 +332,7 @@ COPY --from=backend-deps-gpu /opt/site-packages /usr/local/lib/python3.12/site-p
 COPY README.md /app/README.md
 COPY src /app/src
 COPY --from=frontend /app/web/build /app/src/stt_vault/static
-RUN ["python", "-c", "import subprocess, fastapi, uvicorn, pydantic_settings, openai, numpy, onnxruntime, jwt, multipart, stt_vault.core.app; subprocess.run(['ffmpeg', '-version'], check=True, stdout=subprocess.DEVNULL); subprocess.run(['ffprobe', '-version'], check=True, stdout=subprocess.DEVNULL); print('cpu image ok')"]
+RUN --mount=type=bind,source=docker/image_smoke_test.py,target=/tmp/image_smoke_test.py ["python", "/tmp/image_smoke_test.py"]
 EXPOSE 8080
 CMD ["python", "-m", "stt_vault.core.app"]
 

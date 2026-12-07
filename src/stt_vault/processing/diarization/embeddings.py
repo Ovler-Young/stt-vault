@@ -169,22 +169,27 @@ class CamPlusPlusEmbedder:
             raise
 
     def extract(self, fbanks: Sequence[np.ndarray]) -> np.ndarray:
-        """Compute length-batched 192-d embeddings matching Senko's CAM++ post-ReLU output."""
+        """Compute equal-length-batched 192-d embeddings matching Senko's CAM++ post-ReLU output."""
         if not fbanks:
             return np.empty((0, EMBEDDING_DIM), dtype=np.float32)
 
         prepared = [_pad_short_fbank(fbank) for fbank in fbanks]
-        order = sorted(range(len(prepared)), key=lambda idx: prepared[idx].shape[0])
         output = np.empty((len(prepared), EMBEDDING_DIM), dtype=np.float32)
 
-        for start in range(0, len(order), self.batch_size):
-            batch_indices = order[start : start + self.batch_size]
-            max_frames = max(prepared[idx].shape[0] for idx in batch_indices)
-            batch = np.zeros((len(batch_indices), max_frames, FEATURE_DIM), dtype=np.float32)
-            for row, idx in enumerate(batch_indices):
-                frames = prepared[idx]
-                batch[row, : frames.shape[0], :] = frames
+        # CAM++ pools statistics over every input frame and the ONNX export takes no padding mask,
+        # so each batch holds sequences of a single length. Zero-padding shorter sequences would
+        # make an embedding depend on its batch neighbours and on the device's batch size.
+        by_length: dict[int, list[int]] = {}
+        for idx, frames in enumerate(prepared):
+            by_length.setdefault(frames.shape[0], []).append(idx)
+        batches = [
+            indices[start : start + self.batch_size]
+            for _, indices in sorted(by_length.items())
+            for start in range(0, len(indices), self.batch_size)
+        ]
 
+        for batch_indices in batches:
+            batch = np.stack([prepared[idx] for idx in batch_indices])
             raw = np.asarray(
                 self.session.run([self.output_name], {self.input_name: batch})[0],
                 dtype=np.float32,

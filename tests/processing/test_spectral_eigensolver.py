@@ -1,3 +1,5 @@
+import sys
+
 import numpy as np
 import pytest
 
@@ -92,7 +94,11 @@ def test_partial_eigensolver_honors_oracle_count_above_speaker_limit() -> None:
     assert emb.shape == (200, 6)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="NumPy's bundled LAPACK is located on Linux and macOS only"
+)
 def test_lapack_syevr_resolves_and_matches_full_eigh() -> None:
+    # Fails loudly if a NumPy upgrade hides the fast path, which would make clustering ~3x slower.
     assert _load_lapack_syevr() is not None
     laplacian = _pruned_laplacian(120, 4, 0.7, 9)
 

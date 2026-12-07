@@ -103,8 +103,34 @@ def test_silero_onnx_vad_returns_seconds_using_injected_session(tmp_path: Path) 
 
     assert len(segments) == 1
     start, end = segments[0]
-    assert 0.1 < start < 0.2
-    assert 1.0 < end < 1.5
+    assert 0.05 < start < 0.12
+    assert 1.1 < end < 1.3
+
+
+def test_silero_onnx_vad_defaults_detect_soft_speech_and_bridge_short_pauses(
+    tmp_path: Path,
+) -> None:
+    class StubSession:
+        def audio_forward(self, samples: np.ndarray, sampling_rate: int = 16000) -> np.ndarray:
+            n_frames = (samples.size + 511) // 512
+            probs = np.zeros(n_frames, dtype=np.float32)
+            probs[10:20] = 0.48
+            # 8 frames = 256 ms pause (< 400 ms default): should be bridged.
+            probs[28:38] = 0.48
+            # 16 frames = 512 ms pause (> 400 ms default): should split.
+            probs[54:66] = 0.48
+            return probs
+
+    vad = SileroOnnxVad(
+        tmp_path / "silero.onnx",
+        workers=1,
+        session_factory=lambda _path: StubSession(),
+    )
+    segments = vad.detect(np.zeros(90 * 512, dtype=np.float32))
+
+    assert len(segments) == 2
+    assert segments[0] == pytest.approx((0.24, 1.296), abs=1e-4)
+    assert segments[1] == pytest.approx((1.648, 2.192), abs=1e-4)
 
 
 def test_sequence_vad_onnx_parallel_matches_single_stream_when_cached() -> None:

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import ctypes
+import functools
 import math
+import sys
 from collections.abc import Callable
-from typing import Protocol
+from pathlib import Path
+from typing import Any, NamedTuple, Protocol
 
 import numpy as np
-from scipy.linalg import eigh
 
 
 class SenkoSpectralCluster(Protocol):
@@ -40,6 +43,169 @@ def _degenerate_gap_tolerance(laplacian: np.ndarray) -> float:
     return max(_DEGENERATE_GAP_RTOL, _DEGENERATE_GAP_EPS_FACTOR * eps) * scale
 
 
+class _LapackSyevr(NamedTuple):
+    ssyevr: Any
+    dsyevr: Any
+    c_int: type[ctypes.c_int32] | type[ctypes.c_int64]
+    np_int: type[np.int32] | type[np.int64]
+
+
+_SYEVR_ARGTYPES = (
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    *([ctypes.c_void_p] * 18),
+    ctypes.c_size_t,
+    ctypes.c_size_t,
+    ctypes.c_size_t,
+)
+
+
+def _bind_syevr(
+    lib: ctypes.CDLL,
+    ssyevr_name: str,
+    dsyevr_name: str,
+    c_int: type[ctypes.c_int32] | type[ctypes.c_int64],
+    np_int: type[np.int32] | type[np.int64],
+) -> _LapackSyevr | None:
+    ssyevr = getattr(lib, ssyevr_name, None)
+    dsyevr = getattr(lib, dsyevr_name, None)
+    if ssyevr is None or dsyevr is None:
+        return None
+    for fn in (ssyevr, dsyevr):
+        fn.argtypes = _SYEVR_ARGTYPES
+        fn.restype = None
+    return _LapackSyevr(ssyevr=ssyevr, dsyevr=dsyevr, c_int=c_int, np_int=np_int)
+
+
+@functools.lru_cache(maxsize=1)
+def _load_lapack_syevr() -> _LapackSyevr | None:
+    """Locate ILP64 OpenBLAS (bundled with NumPy) or LP64 system LAPACK ``syevr`` symbols."""
+    np_root = Path(np.__file__).resolve().parent
+    openblas_candidates: list[Path] = []
+    for lib_dir, pattern in (
+        (np_root.parent / "numpy.libs", "*openblas*.so*"),
+        (np_root / ".dylibs", "*openblas*.dylib"),
+    ):
+        if lib_dir.is_dir():
+            openblas_candidates.extend(sorted(lib_dir.glob(pattern)))
+
+    for cand in openblas_candidates:
+        try:
+            lib = ctypes.CDLL(str(cand))
+        except OSError:
+            continue
+        bound = _bind_syevr(lib, "scipy_ssyevr_64_", "scipy_dsyevr_64_", ctypes.c_int64, np.int64)
+        if bound is not None:
+            return bound
+
+    sys_candidates = (
+        ("/System/Library/Frameworks/Accelerate.framework/Accelerate",)
+        if sys.platform == "darwin"
+        else ("liblapack.so.3", "liblapack.so")
+    )
+    for name in sys_candidates:
+        try:
+            lib = ctypes.CDLL(name)
+        except OSError:
+            continue
+        bound = _bind_syevr(lib, "ssyevr_", "dsyevr_", ctypes.c_int32, np.int32)
+        if bound is not None:
+            return bound
+    return None
+
+
+def _full_eigh_prefix(laplacian: np.ndarray, num_eigs: int) -> tuple[np.ndarray, np.ndarray]:
+    lambdas, eig_vecs = np.linalg.eigh(laplacian)
+    return lambdas[:num_eigs], eig_vecs[:, :num_eigs]
+
+
+def _partial_eigh(laplacian: np.ndarray, num_eigs: int) -> tuple[np.ndarray, np.ndarray]:
+    """Compute the smallest ``num_eigs`` eigenpairs via LAPACK ``syevr`` or ``np.linalg.eigh``."""
+    n = laplacian.shape[0]
+    if n == 0 or num_eigs <= 0:
+        return np.empty(0, dtype=laplacian.dtype), np.empty((n, 0), dtype=laplacian.dtype)
+
+    m_req = min(num_eigs, n)
+    lapack = _load_lapack_syevr() if m_req < n else None
+    if lapack is None:
+        return _full_eigh_prefix(laplacian, m_req)
+
+    is_f32 = laplacian.dtype == np.float32
+    dtype = np.float32 if is_f32 else np.float64
+    c_real = ctypes.c_float if is_f32 else ctypes.c_double
+    fn = lapack.ssyevr if is_f32 else lapack.dsyevr
+    c_int = lapack.c_int
+
+    a = np.array(laplacian, dtype=dtype, order="F", copy=True)
+    n_c = c_int(n)
+    il, iu = c_int(1), c_int(m_req)
+    vl, vu, abstol = c_real(0.0), c_real(0.0), c_real(0.0)
+    m_out = c_int(0)
+    w = np.empty(n, dtype=dtype)
+    z = np.empty((n, m_req), dtype=dtype, order="F")
+    isuppz = np.empty(2 * n, dtype=lapack.np_int)
+    work_q = c_real(0.0)
+    iwork_q = c_int(0)
+    lwork_q = c_int(-1)
+    liwork_q = c_int(-1)
+    info = c_int(0)
+
+    args_prefix = (
+        b"V",
+        b"I",
+        b"L",
+        ctypes.byref(n_c),
+        a.ctypes.data_as(ctypes.c_void_p),
+        ctypes.byref(n_c),
+        ctypes.byref(vl),
+        ctypes.byref(vu),
+        ctypes.byref(il),
+        ctypes.byref(iu),
+        ctypes.byref(abstol),
+        ctypes.byref(m_out),
+        w.ctypes.data_as(ctypes.c_void_p),
+        z.ctypes.data_as(ctypes.c_void_p),
+        ctypes.byref(n_c),
+        isuppz.ctypes.data_as(ctypes.c_void_p),
+    )
+    fn(
+        *args_prefix,
+        ctypes.byref(work_q),
+        ctypes.byref(lwork_q),
+        ctypes.byref(iwork_q),
+        ctypes.byref(liwork_q),
+        ctypes.byref(info),
+        1,
+        1,
+        1,
+    )
+    lwork_val = int(math.ceil(work_q.value))
+    liwork_val = int(iwork_q.value)
+    if info.value != 0 or lwork_val <= 0 or liwork_val <= 0:
+        return _full_eigh_prefix(laplacian, m_req)
+
+    lwork = c_int(lwork_val)
+    liwork = c_int(liwork_val)
+    work = np.empty(lwork_val, dtype=dtype)
+    iwork = np.empty(liwork_val, dtype=lapack.np_int)
+    fn(
+        *args_prefix,
+        work.ctypes.data_as(ctypes.c_void_p),
+        ctypes.byref(lwork),
+        iwork.ctypes.data_as(ctypes.c_void_p),
+        ctypes.byref(liwork),
+        ctypes.byref(info),
+        1,
+        1,
+        1,
+    )
+    if info.value != 0 or int(m_out.value) != m_req:
+        return _full_eigh_prefix(laplacian, m_req)
+
+    return w[:m_req], np.ascontiguousarray(z[:, :m_req])
+
+
 def partial_spectral_embeddings(
     spectral_cluster: SenkoSpectralCluster,
     laplacian: np.ndarray,
@@ -53,12 +219,7 @@ def partial_spectral_embeddings(
 
     num_eigs = max(spectral_cluster.max_num_spks + 1, k_oracle or 0)
     num_eigs = min(num_eigs, laplacian.shape[0])
-    lambdas, eig_vecs = eigh(
-        laplacian,
-        subset_by_index=[0, num_eigs - 1],
-        driver="evr",
-        check_finite=False,
-    )
+    lambdas, eig_vecs = _partial_eigh(laplacian, num_eigs)
 
     if k_oracle is not None:
         num_of_spk = k_oracle

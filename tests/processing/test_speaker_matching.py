@@ -1,5 +1,11 @@
+import numpy as np
+
 from stt_vault.core.models.records import KnownSpeaker, SpeakerExemplar
-from stt_vault.processing.diarization import confirmed_local_speakers, match_speakers
+from stt_vault.processing.diarization import (
+    _linear_sum_assignment_max,
+    confirmed_local_speakers,
+    match_speakers,
+)
 
 
 def known(speaker_id: str, name: str, centroid: list[float]) -> KnownSpeaker:
@@ -104,3 +110,32 @@ def test_references_with_other_dimensions_are_ignored() -> None:
     )
 
     assert matches["SPEAKER_00"]["speaker_id"] == "SPEAKER_00"
+
+
+def test_linear_sum_assignment_max_handles_square_rectangular_empty_and_ties() -> None:
+    assert _linear_sum_assignment_max(np.empty((0, 3), dtype=np.float64)) == ([], [])
+    assert _linear_sum_assignment_max(np.empty((3, 0), dtype=np.float64)) == ([], [])
+
+    # Square matrix
+    square = np.array([[4.0, 1.0, 3.0], [2.0, 0.0, 5.0], [3.0, 2.0, 2.0]])
+    rows, cols = _linear_sum_assignment_max(square)
+    assert rows == [0, 1, 2]
+    assert len(set(cols)) == 3
+    assert square[rows, cols].sum() == 11.0  # 3 + 5 + 3 or 4 + 5 + 2
+
+    # Tall matrix (m > n): exercises internal transpose
+    tall = np.array([[10.0, 1.0], [1.0, 10.0], [2.0, 2.0], [3.0, 3.0]])
+    t_rows, t_cols = _linear_sum_assignment_max(tall)
+    assert (t_rows, t_cols) == ([0, 1], [0, 1])
+
+    # Wide matrix (m < n)
+    wide = np.array([[1.0, 9.0, 2.0, 0.0], [0.0, 2.0, 8.0, 1.0]])
+    w_rows, w_cols = _linear_sum_assignment_max(wide)
+    assert (w_rows, w_cols) == ([0, 1], [1, 2])
+
+    # Tie matrix: exact maximum weight even when all entries tie
+    ties = np.ones((3, 3), dtype=np.float64)
+    tie_rows, tie_cols = _linear_sum_assignment_max(ties)
+    assert tie_rows == [0, 1, 2]
+    assert len(set(tie_cols)) == 3
+    assert ties[tie_rows, tie_cols].sum() == 3.0

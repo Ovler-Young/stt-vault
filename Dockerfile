@@ -101,7 +101,6 @@ RUN --mount=type=cache,target=/var/cache/uv \
         /opt/site-packages/numpy/f2py \
         /opt/site-packages/numpy/include \
         /opt/site-packages/numpy/typing \
-        /opt/site-packages/numpy/_typing \
         /opt/site-packages/numpy/doc \
         /opt/site-packages/numpy/distutils \
         /opt/site-packages/numpy/_core/*_tests*.so \

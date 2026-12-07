@@ -244,6 +244,10 @@ for b in trace_bins:
 for dl_name in [
     "libstdc++.so.6",
     "libgcc_s.so.1",
+    "libdl.so.2",
+    "libpthread.so.0",
+    "librt.so.1",
+    "libutil.so.1",
     "libnss_files.so.2",
     "libnss_dns.so.2",
     "libresolv.so.2",
@@ -296,6 +300,7 @@ COPY --from=backend-deps-cpu /opt/site-packages /usr/local/lib/python3.12/site-p
 COPY README.md /app/README.md
 COPY src /app/src
 COPY --from=frontend /app/web/build /app/src/stt_vault/static
+RUN ["python", "-c", "import subprocess, fastapi, uvicorn, pydantic_settings, openai, numpy, onnxruntime, jwt, multipart, stt_vault.core.app; subprocess.run(['ffmpeg', '-version'], check=True, stdout=subprocess.DEVNULL); subprocess.run(['ffprobe', '-version'], check=True, stdout=subprocess.DEVNULL); print('cpu image ok')"]
 EXPOSE 8080
 CMD ["python", "-m", "stt_vault.core.app"]
 
@@ -327,6 +332,7 @@ COPY --from=backend-deps-gpu /opt/site-packages /usr/local/lib/python3.12/site-p
 COPY README.md /app/README.md
 COPY src /app/src
 COPY --from=frontend /app/web/build /app/src/stt_vault/static
+RUN ["python", "-c", "import subprocess, fastapi, uvicorn, pydantic_settings, openai, numpy, onnxruntime, jwt, multipart, stt_vault.core.app; subprocess.run(['ffmpeg', '-version'], check=True, stdout=subprocess.DEVNULL); subprocess.run(['ffprobe', '-version'], check=True, stdout=subprocess.DEVNULL); print('cpu image ok')"]
 EXPOSE 8080
 CMD ["python", "-m", "stt_vault.core.app"]
 

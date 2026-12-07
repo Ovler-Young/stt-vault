@@ -9,6 +9,7 @@ import os
 import struct
 import subprocess
 import tempfile
+import traceback
 import wave
 import zlib
 from pathlib import Path
@@ -17,6 +18,7 @@ import numpy as np
 import onnxruntime
 
 import stt_vault.core.app  # noqa: F401  # the whole web application must import
+from stt_vault.core.diagnostics.logging import configure_logging
 from stt_vault.processing.diarization.embeddings import CamPlusPlusEmbedder
 from stt_vault.processing.diarization.models import (
     CAMPPLUS_MODEL,
@@ -101,9 +103,7 @@ def build_sample_video(workdir: Path) -> Path:
     return video
 
 
-def check_media_pipeline(workdir: Path) -> None:
-    video = build_sample_video(workdir)
-
+def check_transcoding(video: Path, workdir: Path) -> None:
     assert ffprobe_media_type(video) == "video"
     assert len(ffprobe_audio_streams(video)) == 2
 
@@ -119,6 +119,9 @@ def check_media_pipeline(workdir: Path) -> None:
     chunk = extract_audio_chunk(wav_path, workdir / "chunk.m4a", 0.5, 2.5)
     assert abs(ffprobe_duration(chunk) - 2.0) < 0.2
 
+
+def check_playback(video: Path, workdir: Path) -> None:
+    del video
     tracks = workdir / "tracks.m4a"
     subprocess.run(
         [
@@ -144,16 +147,47 @@ def check_media_pipeline(workdir: Path) -> None:
         )
         assert b"ftyp" in stream.stdout[:64]
 
-    # MJPEG is intra-only, so the keyframe probe must parse real ffprobe output as all-key.
+
+def check_keyframe_probe(video: Path, workdir: Path) -> None:
+    del workdir
+    # MJPEG is intra-only, so the probe must read real ffprobe output as all keyframes.
     assert _should_use_keyframe_only(video, 1.0)
+
+
+def check_slide_detection(video: Path, workdir: Path) -> None:
+    del workdir
     for keyframe_only in (True, False):
         events = detect_slide_changes(
             video, sample_interval_seconds=1.0, min_gap_seconds=0.5, keyframe_only=keyframe_only
         )
-        assert [event["timestamp"] for event in events] == [2.0], events
+        assert [event["timestamp"] for event in events] == [2.0], (keyframe_only, events)
 
+
+def check_thumbnail(video: Path, workdir: Path) -> None:
     thumbnail = extract_thumbnail(video, workdir / "thumb.jpg", 2.0)
     assert thumbnail.read_bytes()[:2] == b"\xff\xd8"
+
+
+MEDIA_CHECKS = (
+    check_transcoding,
+    check_playback,
+    check_keyframe_probe,
+    check_slide_detection,
+    check_thumbnail,
+)
+
+
+def check_media_pipeline(workdir: Path) -> list[str]:
+    """Run every media check, returning the names of those that failed."""
+    video = build_sample_video(workdir)
+    failed: list[str] = []
+    for check in MEDIA_CHECKS:
+        try:
+            check(video, workdir)
+        except Exception:
+            traceback.print_exc()
+            failed.append(check.__name__)
+    return failed
 
 
 def check_models() -> None:
@@ -169,11 +203,16 @@ def check_models() -> None:
 
 
 def main() -> None:
+    # The app's structured logs carry the ffmpeg stderr of any failed command.
+    configure_logging()
+
     # Without NumPy's bundled LAPACK the clustering eigensolver silently runs ~3x slower.
     assert _load_lapack_syevr() is not None, "LAPACK syevr not found next to NumPy"
     check_models()
     with tempfile.TemporaryDirectory() as tmp:
-        check_media_pipeline(Path(tmp))
+        failed = check_media_pipeline(Path(tmp))
+    if failed:
+        raise SystemExit(f"image smoke test failed: {', '.join(failed)}")
     print("image smoke test ok")
 
 

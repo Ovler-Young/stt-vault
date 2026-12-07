@@ -24,7 +24,7 @@ class ProviderDiarizationPayload(TypedDict, total=False):
 
 class DiarizationProvider(Protocol):
     def diarize(
-        self, wav_path: str, *, generate_colors: bool
+        self, wav_path: str, *, generate_colors: bool = False
     ) -> ProviderDiarizationPayload | None: ...
 
 

@@ -26,7 +26,10 @@ def test_diarization_package_owns_its_cohesive_modules() -> None:
         "__init__.py",
         "contracts.py",
         "embeddings.py",
+        "fbank.py",
         "instrumentation.py",
+        "models.py",
+        "pipeline.py",
         "spectral.py",
         "vad.py",
     }

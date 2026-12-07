@@ -1,9 +1,12 @@
 import json
 import logging
+import math
 import subprocess
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
+
+import numpy as np
 
 from stt_vault.core.diagnostics.process import (
     ProcessFactory,
@@ -18,10 +21,14 @@ FRAME_HEIGHT = 18
 FRAME_BYTES = FRAME_WIDTH * FRAME_HEIGHT
 THUMB_WIDTH = 160
 THUMB_HEIGHT = 90
+KEYFRAME_GAP_FALLBACK_FACTOR = 10.0
+MIN_KEYFRAME_GAP_FALLBACK_SECONDS = 30.0
+_KEYFRAME_PROBE_TIMEOUT_SECONDS = 10
 logger = logging.getLogger(__name__)
 
 
 CommandRunner = Callable[[list[str]], subprocess.CompletedProcess[object]]
+ProbeRunner = Callable[[list[str]], subprocess.CompletedProcess[str]]
 ThumbnailExtractor = Callable[[Path, Path, float, CommandRunner], Path]
 
 
@@ -35,6 +42,67 @@ class VisualProcessingError(RuntimeError):
 
 def run_checked_command(command: list[str]) -> subprocess.CompletedProcess[object]:
     return subprocess.run(command, check=True)
+
+
+def _run_probe_command(command: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=_KEYFRAME_PROBE_TIMEOUT_SECONDS,
+    )
+
+
+def _should_use_keyframe_only(
+    media_path: Path,
+    sample_interval_seconds: float,
+    *,
+    probe_runner: ProbeRunner | None = None,
+) -> bool:
+    """Return True when keyframes are dense enough to avoid full video decoding."""
+    runner = probe_runner or _run_probe_command
+    command = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-skip_frame",
+        "nokey",
+        "-show_entries",
+        "packet=pts_time",
+        "-of",
+        "csv=p=0",
+        str(media_path),
+    ]
+    try:
+        result = runner(command)
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+    timestamps: list[float] = []
+    for line in (result.stdout or "").splitlines():
+        token = line.strip().rstrip(",")
+        if not token:
+            continue
+        try:
+            value = float(token)
+        except ValueError:
+            continue
+        if math.isfinite(value):
+            timestamps.append(value)
+
+    if len(timestamps) < 2:
+        return False
+
+    timestamps.sort()
+    max_allowed_gap = max(
+        MIN_KEYFRAME_GAP_FALLBACK_SECONDS,
+        KEYFRAME_GAP_FALLBACK_FACTOR * sample_interval_seconds,
+    )
+    max_gap = max(timestamps[idx] - timestamps[idx - 1] for idx in range(1, len(timestamps)))
+    return max_gap <= max_allowed_gap
 
 
 def run_thumbnail_extractor(
@@ -53,17 +121,37 @@ def detect_slide_changes(
     threshold: float = 18.0,
     min_gap_seconds: float = 6.0,
     process_factory: ProcessFactory = start_process,
+    keyframe_only: bool | None = None,
+    probe_runner: ProbeRunner | None = None,
 ) -> list[VisualEvent]:
     if sample_interval_seconds <= 0:
         raise ValueError("sample_interval_seconds must be positive")
 
+    if keyframe_only is None:
+        if probe_runner is not None or (process_factory is start_process and media_path.exists()):
+            use_keyframes = _should_use_keyframe_only(
+                media_path, sample_interval_seconds, probe_runner=probe_runner
+            )
+        else:
+            use_keyframes = True
+    else:
+        use_keyframes = keyframe_only
+
+    skip_mode = "nokey" if use_keyframes else "nonref"
     command = [
         "ffmpeg",
         "-hide_banner",
         "-loglevel",
         "error",
+        "-threads",
+        "1",
+        "-skip_frame",
+        skip_mode,
         "-i",
         str(media_path),
+        "-an",
+        "-sn",
+        "-dn",
         "-vf",
         f"fps=1/{sample_interval_seconds},scale={FRAME_WIDTH}:{FRAME_HEIGHT},format=gray",
         "-f",
@@ -134,10 +222,12 @@ def detect_slide_changes(
 
 
 def frame_difference(left: bytes, right: bytes) -> float:
-    total = 0
-    for left_value, right_value in zip(left, right, strict=False):
-        total += abs(left_value - right_value)
-    return total / max(1, min(len(left), len(right)))
+    length = min(len(left), len(right))
+    if length == 0:
+        return 0.0
+    left_arr = np.frombuffer(left, dtype=np.uint8, count=length).astype(np.int16)
+    right_arr = np.frombuffer(right, dtype=np.uint8, count=length).astype(np.int16)
+    return float(np.abs(left_arr - right_arr).mean())
 
 
 def write_visual_events_export(
@@ -191,6 +281,9 @@ def extract_thumbnail(
             f"{max(0.0, timestamp):.3f}",
             "-i",
             str(media_path),
+            "-an",
+            "-sn",
+            "-dn",
             "-frames:v",
             "1",
             "-vf",

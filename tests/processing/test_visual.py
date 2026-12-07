@@ -1,11 +1,16 @@
 import io
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from stt_vault.processing.visual import (
+    FRAME_BYTES,
     VisualProcessingError,
+    _should_use_keyframe_only,
     detect_slide_changes,
+    extract_thumbnail,
+    frame_difference,
     write_visual_event_thumbnails,
 )
 
@@ -79,6 +84,20 @@ class ReadFailureFfmpeg:
         return 0
 
 
+class SuccessFfmpeg:
+    def __init__(self, frames: list[bytes]) -> None:
+        self._chunks = [*frames, b""]
+        self.stdout = type(
+            "Output",
+            (),
+            {"read": lambda _self, _size: self._chunks.pop(0), "close": lambda _self: None},
+        )()
+        self.stderr = io.BytesIO(b"")
+
+    def wait(self) -> int:
+        return 0
+
+
 def test_slide_change_failure_does_not_expose_ffmpeg_diagnostics(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -113,6 +132,88 @@ def test_slide_change_read_failure_waits_joins_and_closes_pipes() -> None:
     assert process.waited is True
     assert process.stdout_closed is True
     assert process.stderr_closed is True
+
+
+def test_slide_detection_uses_keyframe_skipping_when_keyframes_are_dense() -> None:
+    commands: list[list[str]] = []
+    frames = [bytes([10]) * FRAME_BYTES, bytes([40]) * FRAME_BYTES]
+
+    def probe_runner(command: list[str]) -> subprocess.CompletedProcess[str]:
+        assert "-skip_frame" in command
+        return subprocess.CompletedProcess(command, 0, stdout="0.0\n2.0\n4.0\n", stderr="")
+
+    def factory(command: list[str]) -> SuccessFfmpeg:
+        commands.append(command)
+        return SuccessFfmpeg(list(frames))
+
+    events = detect_slide_changes(
+        Path("slides.mp4"), process_factory=factory, probe_runner=probe_runner
+    )
+
+    assert len(events) == 1
+    assert events[0]["timestamp"] == 2.0
+    assert events[0]["score"] == 30.0
+    cmd = commands[0]
+    assert cmd[cmd.index("-skip_frame") + 1] == "nokey"
+    assert cmd.index("-skip_frame") < cmd.index("-i")
+    assert cmd[cmd.index("-threads") + 1] == "1"
+    assert {"-an", "-sn", "-dn"}.issubset(cmd)
+
+
+def test_slide_detection_falls_back_to_nonref_when_keyframes_are_sparse() -> None:
+    commands: list[list[str]] = []
+
+    def probe_runner(command: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(command, 0, stdout="0.0\n45.0\n", stderr="")
+
+    def factory(command: list[str]) -> SuccessFfmpeg:
+        commands.append(command)
+        return SuccessFfmpeg([])
+
+    detect_slide_changes(
+        Path("sparse.mp4"),
+        sample_interval_seconds=2.0,
+        process_factory=factory,
+        probe_runner=probe_runner,
+    )
+
+    assert commands[0][commands[0].index("-skip_frame") + 1] == "nonref"
+
+
+def test_should_use_keyframe_only_handles_errors_and_single_keyframe() -> None:
+    assert not _should_use_keyframe_only(
+        Path("one.mp4"),
+        2.0,
+        probe_runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout="0.0\n", stderr=""),
+    )
+    assert not _should_use_keyframe_only(
+        Path("err.mp4"),
+        2.0,
+        probe_runner=lambda _cmd: (_ for _ in ()).throw(subprocess.TimeoutExpired("ffprobe", 10)),
+    )
+
+
+def test_frame_difference_matches_exact_mean_abs_diff() -> None:
+    assert frame_difference(b"", b"") == 0.0
+    assert frame_difference(b"\x00\xff", b"\x0a\xfa\x11") == 7.5
+
+
+def test_extract_thumbnail_disables_audio_subtitle_and_data_streams(tmp_path: Path) -> None:
+    recorded: list[list[str]] = []
+
+    extract_thumbnail(
+        tmp_path / "clip.mp4",
+        tmp_path / "out" / "thumb.jpg",
+        12.5,
+        runner=lambda cmd: (
+            recorded.append(cmd),
+            subprocess.CompletedProcess(cmd, 0),
+        )[1],
+    )
+
+    cmd = recorded[0]
+    assert {"-an", "-sn", "-dn"}.issubset(cmd)
+    assert cmd.index("-i") < cmd.index("-an")
 
 
 def test_write_visual_event_thumbnails_uses_injected_extractor(tmp_path: Path) -> None:

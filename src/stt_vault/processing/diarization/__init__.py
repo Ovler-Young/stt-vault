@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import cast
 
 import numpy as np
-from scipy.optimize import linear_sum_assignment
 
 from stt_vault.core.models.api import DiarizationResult, JsonValue
 from stt_vault.core.models.records import KnownSpeaker, SpeakerExemplar, SpeakerMatch
@@ -114,6 +113,74 @@ def cosine_similarity(left: list[float], right: list[float]) -> float:
     return float(np.dot(left_array, right_array) / denominator)
 
 
+def _linear_sum_assignment_max(weights: np.ndarray) -> tuple[list[int], list[int]]:
+    """Solve exact maximum-weight rectangular assignment via the Hungarian algorithm."""
+    arr = np.asarray(weights, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2-D weight matrix, got {arr.ndim}-D")
+    n_rows, n_cols = arr.shape
+    if n_rows == 0 or n_cols == 0:
+        return [], []
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Weight matrix must contain only finite values")
+
+    transposed = n_rows > n_cols
+    cost_arr = -arr.T if transposed else -arr
+    m_rows, m_cols = cost_arr.shape
+    matrix: list[list[float]] = cost_arr.tolist()
+
+    inf = float("inf")
+    u = [0.0] * (m_rows + 1)
+    v = [0.0] * (m_cols + 1)
+    p = [0] * (m_cols + 1)
+    way = [0] * (m_cols + 1)
+
+    for i in range(1, m_rows + 1):
+        p[0] = i
+        j0 = 0
+        minv = [inf] * (m_cols + 1)
+        used = [False] * (m_cols + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = inf
+            j1 = 0
+            row_costs = matrix[i0 - 1]
+            for j in range(1, m_cols + 1):
+                if not used[j]:
+                    cur = row_costs[j - 1] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j] = cur
+                        way[j] = j0
+                    if minv[j] < delta:
+                        delta = minv[j]
+                        j1 = j
+            for j in range(m_cols + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+
+    pairs: list[tuple[int, int]] = []
+    for j in range(1, m_cols + 1):
+        if p[j] != 0:
+            row_idx = p[j] - 1
+            col_idx = j - 1
+            pairs.append((col_idx, row_idx) if transposed else (row_idx, col_idx))
+    pairs.sort()
+    return [row for row, _ in pairs], [col for _, col in pairs]
+
+
 def confirmed_local_speakers(
     asset_id: str,
     centroids: Mapping[str, list[float]],
@@ -191,7 +258,7 @@ def match_speakers(
             ]
         )
         eligible = scores >= threshold
-        rows, cols = linear_sum_assignment(np.where(eligible, scores, 0.0), maximize=True)
+        rows, cols = _linear_sum_assignment_max(np.where(eligible, scores, 0.0))
         for row, col in zip(rows, cols, strict=True):
             if eligible[row, col]:
                 known = candidates[col]

@@ -3,6 +3,8 @@ import pytest
 
 from stt_vault.processing.diarization.spectral import (
     SpectralClusterer,
+    _load_lapack_syevr,
+    _partial_eigh,
     partial_spectral_embeddings,
 )
 
@@ -88,3 +90,34 @@ def test_partial_eigensolver_honors_oracle_count_above_speaker_limit() -> None:
 
     assert count == 6
     assert emb.shape == (200, 6)
+
+
+def test_lapack_syevr_resolves_and_matches_full_eigh() -> None:
+    assert _load_lapack_syevr() is not None
+    laplacian = _pruned_laplacian(120, 4, 0.7, 9)
+
+    for dtype, atol in ((np.float64, 1e-6), (np.float32, 1e-4)):
+        typed = laplacian.astype(dtype)
+        vals, vecs = _partial_eigh(typed, 16)
+        ref_vals, ref_vecs = np.linalg.eigh(typed.astype(np.float64))
+
+        assert vals.dtype == dtype
+        assert vecs.dtype == dtype
+        assert vecs.shape == (120, 16)
+        np.testing.assert_allclose(vals, ref_vals[:16], atol=atol, rtol=0)
+        np.testing.assert_allclose(
+            _projector(vecs[:, :4]), _projector(ref_vecs[:, :4]), atol=atol, rtol=0
+        )
+
+
+def test_partial_eigh_fallback_without_lapack(monkeypatch: pytest.MonkeyPatch) -> None:
+    laplacian = _pruned_laplacian(80, 3, 0.6, 11)
+    monkeypatch.setattr(
+        "stt_vault.processing.diarization.spectral._load_lapack_syevr", lambda: None
+    )
+
+    vals, vecs = _partial_eigh(laplacian, 10)
+    ref_vals, ref_vecs = np.linalg.eigh(laplacian)
+
+    np.testing.assert_array_equal(vals, ref_vals[:10])
+    np.testing.assert_array_equal(vecs, ref_vecs[:, :10])

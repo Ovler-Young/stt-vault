@@ -29,6 +29,7 @@ def test_diarization_package_owns_its_cohesive_modules() -> None:
         "fbank.py",
         "instrumentation.py",
         "models.py",
+        "native.py",
         "pipeline.py",
         "spectral.py",
         "vad.py",

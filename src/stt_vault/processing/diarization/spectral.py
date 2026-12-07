@@ -7,7 +7,8 @@ from collections.abc import Callable
 from typing import Protocol
 
 import numpy as np
-from scipy.linalg import eigh
+
+from .contracts import DEFAULT_CLUSTERING_MAX_MEMORY_MB
 
 
 class SenkoSpectralCluster(Protocol):
@@ -30,7 +31,6 @@ _DEGENERATE_GAP_EPS_FACTOR = 100
 MAX_SPEAKERS = 30
 # Similarity, pruned, symmetrized, and Laplacian N x N float32 matrices (~16.1-16.8 bytes/pair).
 SPECTRAL_BYTES_PER_PAIR = 17
-DEFAULT_CLUSTERING_MAX_MEMORY_MB = 512
 MIN_CHUNK_EMBEDDINGS = 500
 
 
@@ -53,12 +53,9 @@ def partial_spectral_embeddings(
 
     num_eigs = max(spectral_cluster.max_num_spks + 1, k_oracle or 0)
     num_eigs = min(num_eigs, laplacian.shape[0])
-    lambdas, eig_vecs = eigh(
-        laplacian,
-        subset_by_index=[0, num_eigs - 1],
-        driver="evr",
-        check_finite=False,
-    )
+    all_lambdas, all_vecs = np.linalg.eigh(laplacian)
+    lambdas = all_lambdas[:num_eigs]
+    eig_vecs = all_vecs[:, :num_eigs]
 
     if k_oracle is not None:
         num_of_spk = k_oracle

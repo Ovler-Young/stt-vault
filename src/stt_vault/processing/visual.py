@@ -6,8 +6,6 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 
-import numpy as np
-
 from stt_vault.core.diagnostics.process import (
     ProcessFactory,
     command_name,
@@ -225,9 +223,7 @@ def frame_difference(left: bytes, right: bytes) -> float:
     length = min(len(left), len(right))
     if length == 0:
         return 0.0
-    left_arr = np.frombuffer(left, dtype=np.uint8, count=length).astype(np.int16)
-    right_arr = np.frombuffer(right, dtype=np.uint8, count=length).astype(np.int16)
-    return float(np.abs(left_arr - right_arr).mean())
+    return sum(abs(a - b) for a, b in zip(left[:length], right[:length], strict=True)) / length
 
 
 def write_visual_events_export(

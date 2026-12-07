@@ -1,20 +1,26 @@
+import math
+import os
 import threading
 import time
 from collections.abc import Mapping, Sequence
 from functools import partial
 from pathlib import Path
-from typing import cast
-
-import numpy as np
-from scipy.optimize import linear_sum_assignment
+from typing import Any, cast
 
 from stt_vault.core.models.api import DiarizationResult, JsonValue
 from stt_vault.core.models.records import KnownSpeaker, SpeakerExemplar, SpeakerMatch
 
-from .contracts import DiarizationProvider, DiarizerFactory
+from .contracts import (
+    DEFAULT_CLUSTERING_MAX_MEMORY_MB,
+    DiarizationProvider,
+    DiarizerFactory,
+)
+from .contracts import AudioFormatError as AudioFormatError
 from .instrumentation import current_rss_mb
-from .pipeline import OnnxDiarizer
-from .spectral import DEFAULT_CLUSTERING_MAX_MEMORY_MB
+from .native import NativeOnnxDiarizer, resolve_native_diarizer_bin
+
+# Kept as an attribute for test monkeypatching without eagerly importing numpy-backed .pipeline.
+OnnxDiarizer: Any | None = None
 
 
 def _create_onnx_diarizer(
@@ -23,10 +29,34 @@ def _create_onnx_diarizer(
     clustering_max_memory_mb: float = DEFAULT_CLUSTERING_MAX_MEMORY_MB,
     models_dir: Path | None = None,
 ) -> DiarizationProvider:
-    return OnnxDiarizer(
-        device=device,
-        clustering_max_memory_mb=clustering_max_memory_mb,
-        models_dir=models_dir,
+    if OnnxDiarizer is not None:
+        return cast(
+            DiarizationProvider,
+            OnnxDiarizer(
+                device=device,
+                clustering_max_memory_mb=clustering_max_memory_mb,
+                models_dir=models_dir,
+            ),
+        )
+    backend = os.environ.get("DIARIZATION_BACKEND", "").strip().lower()
+    if backend != "python" and device.strip().lower() != "cuda":
+        binary_path = resolve_native_diarizer_bin()
+        if binary_path is not None:
+            return NativeOnnxDiarizer(
+                device=device,
+                clustering_max_memory_mb=clustering_max_memory_mb,
+                models_dir=models_dir,
+                binary_path=binary_path,
+            )
+    from .pipeline import OnnxDiarizer as PythonOnnxDiarizer
+
+    return cast(
+        DiarizationProvider,
+        PythonOnnxDiarizer(
+            device=device,
+            clustering_max_memory_mb=clustering_max_memory_mb,
+            models_dir=models_dir,
+        ),
     )
 
 
@@ -101,22 +131,103 @@ class DiarizerManager:
         return self._diarizer
 
 
-def serialize_centroids(centroids: dict[str, np.ndarray]) -> dict[str, list[float]]:
-    return {speaker: centroid.astype(float).tolist() for speaker, centroid in centroids.items()}
+def serialize_centroids(centroids: Mapping[str, Sequence[float]]) -> dict[str, list[float]]:
+    serialized: dict[str, list[float]] = {}
+    for speaker, centroid in centroids.items():
+        if hasattr(centroid, "tolist"):
+            serialized[speaker] = [float(value) for value in centroid.tolist()]
+        else:
+            serialized[speaker] = [float(value) for value in centroid]
+    return serialized
 
 
-def cosine_similarity(left: list[float], right: list[float]) -> float:
-    left_array = np.asarray(left, dtype=np.float32)
-    right_array = np.asarray(right, dtype=np.float32)
-    denominator = np.linalg.norm(left_array) * np.linalg.norm(right_array)
-    if denominator == 0:
+def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
+    dot = 0.0
+    left_sq = 0.0
+    right_sq = 0.0
+    for a, b in zip(left, right, strict=True):
+        fa = float(a)
+        fb = float(b)
+        dot += fa * fb
+        left_sq += fa * fa
+        right_sq += fb * fb
+    denominator = math.sqrt(left_sq) * math.sqrt(right_sq)
+    if denominator == 0.0:
         return 0.0
-    return float(np.dot(left_array, right_array) / denominator)
+    return dot / denominator
+
+
+def _linear_sum_assignment_max(weights: Sequence[Sequence[float]]) -> tuple[list[int], list[int]]:
+    """Exact maximum-weight bipartite matching (Hungarian algorithm) without SciPy."""
+    n_rows = len(weights)
+    n_cols = len(weights[0]) if n_rows > 0 else 0
+    if n_rows == 0 or n_cols == 0:
+        return [], []
+
+    transposed = n_rows > n_cols
+    if transposed:
+        matrix = [[-float(weights[c][r]) for c in range(n_rows)] for r in range(n_cols)]
+        m_rows, m_cols = n_cols, n_rows
+    else:
+        matrix = [[-float(weights[r][c]) for c in range(n_cols)] for r in range(n_rows)]
+        m_rows, m_cols = n_rows, n_cols
+
+    inf = float("inf")
+    u = [0.0] * (m_rows + 1)
+    v = [0.0] * (m_cols + 1)
+    p = [0] * (m_cols + 1)
+    way = [0] * (m_cols + 1)
+
+    for i in range(1, m_rows + 1):
+        p[0] = i
+        j0 = 0
+        minv = [inf] * (m_cols + 1)
+        used = [False] * (m_cols + 1)
+        row_costs = matrix[i - 1]
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = inf
+            j1 = 0
+            cost_i0 = matrix[i0 - 1] if i0 > 0 else row_costs
+            for j in range(1, m_cols + 1):
+                if not used[j]:
+                    cur = cost_i0[j - 1] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j] = cur
+                        way[j] = j0
+                    if minv[j] < delta:
+                        delta = minv[j]
+                        j1 = j
+            for j in range(m_cols + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+
+    pairs: list[tuple[int, int]] = []
+    for j in range(1, m_cols + 1):
+        if p[j] != 0:
+            row_idx = p[j] - 1
+            col_idx = j - 1
+            pairs.append((col_idx, row_idx) if transposed else (row_idx, col_idx))
+    pairs.sort()
+    return [row for row, _ in pairs], [col for _, col in pairs]
 
 
 def confirmed_local_speakers(
     asset_id: str,
-    centroids: Mapping[str, list[float]],
+    centroids: Mapping[str, Sequence[float]],
     exemplars: Sequence[SpeakerExemplar],
 ) -> dict[str, str]:
     """Local speakers a user confirmed in this asset, if diarization still yields that voice.
@@ -131,7 +242,10 @@ def confirmed_local_speakers(
             exemplar["asset_id"] == asset_id
             and centroid is not None
             and len(centroid) == len(exemplar["centroid"])
-            and np.allclose(centroid, exemplar["centroid"], rtol=0.0, atol=1e-6)
+            and all(
+                abs(float(left) - float(right)) <= 1e-6
+                for left, right in zip(centroid, exemplar["centroid"], strict=True)
+            )
         ):
             confirmed[exemplar["local_speaker"]] = exemplar["speaker_id"]
     return confirmed
@@ -174,31 +288,31 @@ def match_speakers(
         for exemplar in exemplars:
             if exemplar["speaker_id"] in references:
                 references[exemplar["speaker_id"]].append(exemplar["centroid"])
-        scores = np.array(
+        scores = [
             [
-                [
-                    max(
-                        (
-                            cosine_similarity(centroids[local], reference)
-                            for reference in references[known["id"]]
-                            if len(reference) == len(centroids[local])
-                        ),
-                        default=float("-inf"),
-                    )
-                    for known in candidates
-                ]
-                for local in open_locals
+                max(
+                    (
+                        cosine_similarity(centroids[local], reference)
+                        for reference in references[known["id"]]
+                        if len(reference) == len(centroids[local])
+                    ),
+                    default=float("-inf"),
+                )
+                for known in candidates
             ]
-        )
-        eligible = scores >= threshold
-        rows, cols = linear_sum_assignment(np.where(eligible, scores, 0.0), maximize=True)
+            for local in open_locals
+        ]
+        assignment_weights = [
+            [score if score >= threshold else 0.0 for score in row] for row in scores
+        ]
+        rows, cols = _linear_sum_assignment_max(assignment_weights)
         for row, col in zip(rows, cols, strict=True):
-            if eligible[row, col]:
+            if scores[row][col] >= threshold:
                 known = candidates[col]
                 matches[open_locals[row]] = {
                     "speaker_id": known["id"],
                     "display_name": known["display_name"],
-                    "score": float(scores[row, col]),
+                    "score": float(scores[row][col]),
                 }
 
     return {
@@ -210,16 +324,37 @@ def match_speakers(
     }
 
 
-def _validated_provider_centroids(value: object) -> dict[str, np.ndarray]:
+def _coerce_centroid_vector(centroid: object) -> list[float]:
+    if isinstance(centroid, str | bytes | bytearray):
+        raise ValueError("Diarization provider returned invalid speaker centroid")
+    if hasattr(centroid, "ndim") and hasattr(centroid, "tolist"):
+        if getattr(centroid, "ndim", None) != 1:
+            raise ValueError("Diarization provider returned invalid speaker centroid")
+        values = centroid.tolist()
+    elif isinstance(centroid, Sequence):
+        values = list(centroid)
+    else:
+        raise ValueError("Diarization provider returned invalid speaker centroid")
+
+    converted: list[float] = []
+    for item in values:
+        if isinstance(item, bool) or not isinstance(item, int | float):
+            raise ValueError("Diarization provider returned invalid speaker centroid")
+        value = float(item)
+        if not math.isfinite(value):
+            raise ValueError("Diarization provider returned invalid speaker centroid")
+        converted.append(value)
+    return converted
+
+
+def _validated_provider_centroids(value: object) -> dict[str, list[float]]:
     if not isinstance(value, Mapping):
         raise ValueError("Diarization provider returned invalid speaker centroids")
-    centroids: dict[str, np.ndarray] = {}
+    centroids: dict[str, list[float]] = {}
     for speaker, centroid in value.items():
-        if not isinstance(speaker, str) or not isinstance(centroid, np.ndarray):
+        if not isinstance(speaker, str):
             raise ValueError("Diarization provider returned invalid speaker centroid")
-        if centroid.ndim != 1 or not np.issubdtype(centroid.dtype, np.number):
-            raise ValueError("Diarization provider returned invalid speaker centroid")
-        centroids[speaker] = centroid
+        centroids[speaker] = _coerce_centroid_vector(centroid)
     return centroids
 
 

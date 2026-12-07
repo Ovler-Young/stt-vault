@@ -1,7 +1,5 @@
 from typing import Literal, Protocol, TypedDict
 
-from openai import OpenAI
-
 from stt_vault.core.config import Settings
 from stt_vault.core.models.records import AssetRecord, TranscriptSegment
 from stt_vault.persistence.workspace.worker_repository import SqliteWorkerRepository
@@ -11,6 +9,7 @@ from .ai_content import (
     format_content_summary,
     parse_content_analysis,
 )
+from .openai_client import OpenAI
 
 
 class SummaryMessage(Protocol):

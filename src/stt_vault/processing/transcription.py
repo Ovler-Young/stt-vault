@@ -7,11 +7,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Protocol
 
-from openai import OpenAI
-
 from stt_vault.core.models.records import SpeakerSegment, TranscriptChunk, TranscriptSegment
 
 from .media_transcoding import extract_audio_chunk
+from .openai_client import OpenAI
 
 ChunkExtractor = Callable[[Path, Path, float, float], Path]
 

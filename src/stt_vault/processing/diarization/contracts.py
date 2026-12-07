@@ -1,14 +1,18 @@
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Protocol, TypedDict
-
-import numpy as np
 
 from stt_vault.core.models.api import JsonValue
 from stt_vault.core.models.records import SpeakerSegment
 
+DEFAULT_CLUSTERING_MAX_MEMORY_MB = 512
+
 type VadSegment = tuple[float, float]
-type ProviderCentroids = dict[str, np.ndarray]
+type ProviderCentroids = dict[str, Sequence[float]]
 type ProviderTimingStats = dict[str, JsonValue]
+
+
+class AudioFormatError(Exception):
+    """Raised when input WAV audio is not 16 kHz mono 16-bit PCM."""
 
 
 class ProviderDiarizationPayload(TypedDict, total=False):
@@ -32,6 +36,8 @@ DiarizerFactory = Callable[[str], DiarizationProvider]
 
 
 __all__ = [
+    "AudioFormatError",
+    "DEFAULT_CLUSTERING_MAX_MEMORY_MB",
     "DiarizationProvider",
     "DiarizerFactory",
     "ProviderCentroids",

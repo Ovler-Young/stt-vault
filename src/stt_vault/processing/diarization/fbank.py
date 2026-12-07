@@ -1,4 +1,4 @@
-"""Deduplicated Kaldi-compatible 80-bin Fbank feature extraction using SciPy PocketFFT."""
+"""Deduplicated Kaldi-compatible 80-bin Fbank feature extraction using NumPy FFT."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-from scipy.fft import rfft
 
 from .contracts import VadSegment
 
@@ -87,8 +86,10 @@ def compute_kaldi_fbank(samples: np.ndarray) -> np.ndarray:
     frames[:, 0] *= 1.0 - PREEMPH_COEFF
     frames *= _POVEY_WINDOW
 
-    spectrum = rfft(frames, n=FFT_SIZE, axis=1)
-    power = spectrum.real * spectrum.real + spectrum.imag * spectrum.imag
+    spectrum = np.fft.rfft(frames, n=FFT_SIZE, axis=1)
+    power = (spectrum.real * spectrum.real + spectrum.imag * spectrum.imag).astype(
+        np.float32, copy=False
+    )
     mel_energies = np.maximum(power @ _MEL_FILTERBANK, _FLOAT32_EPS)
     return np.log(mel_energies).astype(np.float32, copy=False)
 

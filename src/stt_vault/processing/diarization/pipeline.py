@@ -13,7 +13,7 @@ import numpy as np
 from stt_vault.core.models.api import JsonValue
 from stt_vault.core.models.records import SpeakerSegment
 
-from .contracts import ProviderDiarizationPayload, VadSegment
+from .contracts import AudioFormatError, ProviderDiarizationPayload, VadSegment
 from .embeddings import CamPlusPlusEmbedder
 from .fbank import SAMPLE_RATE, extract_subsegment_fbanks, generate_subsegments
 from .models import CAMPPLUS_MODEL, SILERO_VAD_MODEL, resolve_model_path
@@ -22,10 +22,6 @@ from .vad import SileroOnnxVad
 
 _MERGE_MAX_GAP_SECONDS = 4.0
 _MIN_MERGED_SEGMENT_SECONDS = 0.78
-
-
-class AudioFormatError(Exception):
-    """Raised when input WAV audio is not 16 kHz mono 16-bit PCM."""
 
 
 def load_wav_16k_mono(wav_path: str | Path) -> np.ndarray:

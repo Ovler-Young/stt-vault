@@ -36,8 +36,20 @@ jobs:
           uv run --extra dev ruff format --check .
           uv run --extra dev ruff check .
 
-      - name: Test backend
-        run: uv run --extra cpu --extra dev pytest -q
+      - name: Test backend (core dev)
+        run: |
+          uv run --extra dev pytest -q
+          uv run --no-dev python -c "import stt_vault.core.app"
+
+      - name: Build native diarizer and test backend (cpu+dev)
+        run: |
+          uv sync --locked --extra cpu --extra dev
+          ORT_DIR="$(uv run --no-sync python -c 'import pathlib, onnxruntime; print(pathlib.Path(onnxruntime.__file__).parent / "capi")')"
+          REAL_ORT="$(find "$ORT_DIR" -maxdepth 1 -type f -name 'libonnxruntime.so.*' | head -n 1)"
+          ln -sf "$(basename "$REAL_ORT")" "$ORT_DIR/libonnxruntime.so.1"
+          ln -sf libonnxruntime.so.1 "$ORT_DIR/libonnxruntime.so"
+          make -C native clean all ORT_LIB_DIR="$ORT_DIR"
+          DIARIZATION_BIN="$PWD/native/stt-diarize" LD_LIBRARY_PATH="$ORT_DIR" uv run --no-sync pytest -q
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v4

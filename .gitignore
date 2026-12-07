@@ -10,4 +10,6 @@ web/node_modules/
 web/build/
 web/.svelte-kit/
 src/stt_vault/static/
+native/stt-diarize
+native/*.o
 

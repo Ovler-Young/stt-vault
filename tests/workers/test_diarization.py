@@ -64,7 +64,19 @@ def test_diarizer_manager_rejects_malformed_provider_result() -> None:
         manager.diarize("audio.wav")
 
 
-def test_diarizer_manager_rejects_non_array_provider_centroid() -> None:
+@pytest.mark.parametrize(
+    "bad_centroid",
+    [
+        "not-a-centroid",
+        [[0.1, 0.2]],
+        [True, False],
+        [float("nan"), 0.1],
+        np.array([["a", "b"]]),
+        np.array([np.nan, 0.1], dtype=np.float32),
+        np.array([[0.1, 0.2]], dtype=np.float32),
+    ],
+)
+def test_diarizer_manager_rejects_malformed_provider_centroid(bad_centroid: object) -> None:
     class MalformedProvider:
         def diarize(
             self, _wav_path: str, *, generate_colors: bool = False
@@ -73,7 +85,7 @@ def test_diarizer_manager_rejects_non_array_provider_centroid() -> None:
             return {
                 "raw_segments": [],
                 "merged_segments": [],
-                "speaker_centroids": {"SPEAKER_00": [0.1, 0.2]},  # type: ignore[dict-item]
+                "speaker_centroids": {"SPEAKER_00": bad_centroid},  # type: ignore[dict-item]
                 "timing_stats": {},
             }
 
@@ -82,6 +94,32 @@ def test_diarizer_manager_rejects_non_array_provider_centroid() -> None:
 
     with pytest.raises(ValueError, match="invalid speaker centroid"):
         manager.diarize("audio.wav")
+
+
+def test_diarizer_manager_accepts_list_and_array_centroids() -> None:
+    class MixedCentroidProvider:
+        def diarize(
+            self, _wav_path: str, *, generate_colors: bool = False
+        ) -> ProviderDiarizationPayload:
+            assert not generate_colors
+            return {
+                "raw_segments": [],
+                "merged_segments": [],
+                "speaker_centroids": {
+                    "SPEAKER_01": [0.25, 0.75],
+                    "SPEAKER_02": np.array([0.5, 0.5], dtype=np.float32),
+                },
+                "timing_stats": {},
+            }
+
+    manager = DiarizerManager(device="cpu", idle_timeout_seconds=1)
+    manager._diarizer = MixedCentroidProvider()
+    result = manager.diarize("audio.wav")
+    assert result is not None
+    assert result.speaker_centroids == {
+        "SPEAKER_01": [0.25, 0.75],
+        "SPEAKER_02": [0.5, 0.5],
+    }
 
 
 def test_diarizer_manager_uses_injected_factory() -> None:

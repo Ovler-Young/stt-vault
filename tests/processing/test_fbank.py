@@ -38,14 +38,25 @@ def test_compute_kaldi_fbank_handles_empty_short_and_standard_audio() -> None:
     assert np.isfinite(full).all()
 
 
-def test_generate_subsegments_splits_long_regions_and_clamps_short_starts() -> None:
+def test_generate_subsegments_splits_long_regions_and_keeps_short_regions_in_bounds() -> None:
     subsegments, region_indices = generate_subsegments([(0.2, 0.9), (2.0, 5.0)])
 
-    assert subsegments[0] == (0.0, 0.9)
+    assert subsegments[0] == (0.2, 0.9)
     assert region_indices[0] == 0
     assert subsegments[1] == (2.0, 3.5)
     assert subsegments[2] == (2.6, 4.1)
     assert all(idx == 1 for idx in region_indices[1:])
+
+
+def test_short_region_window_does_not_reach_into_preceding_speech() -> None:
+    # Speaker A talks until 10.0 s; speaker B answers briefly at 10.2-10.9 s.
+    subsegments, region_indices = generate_subsegments([(8.0, 10.0), (10.2, 10.9)])
+
+    short_windows = [
+        window for window, region in zip(subsegments, region_indices, strict=True) if region == 1
+    ]
+    assert short_windows == [(10.2, 10.9)]
+    assert subsegments[region_indices.index(0) : region_indices.index(1)][-1] == (8.5, 10.0)
 
 
 def test_deduplicated_region_fbank_matches_direct_per_subsegment_extraction() -> None:

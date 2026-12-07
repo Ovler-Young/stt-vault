@@ -134,13 +134,27 @@ def test_slide_change_read_failure_waits_joins_and_closes_pipes() -> None:
     assert process.stderr_closed is True
 
 
+def probe_result(
+    command: list[str], *, keyframes: list[float], last_packet: float, frame_rate: float = 10.0
+) -> subprocess.CompletedProcess[str]:
+    """Mimic ffprobe compact packet output: every packet, with keyframes flagged ``K``."""
+    lines = []
+    for index in range(int(last_packet * frame_rate) + 1):
+        pts = index / frame_rate
+        flags = "K__" if any(abs(pts - key) < 1e-9 for key in keyframes) else "___"
+        lines.append(f"pts_time={pts:.6f}|flags={flags}")
+    lines.append("pts_time=N/A|flags=___")
+    return subprocess.CompletedProcess(command, 0, stdout="\n".join(lines) + "\n", stderr="")
+
+
 def test_slide_detection_uses_keyframe_skipping_when_keyframes_are_dense() -> None:
     commands: list[list[str]] = []
     frames = [bytes([10]) * FRAME_BYTES, bytes([40]) * FRAME_BYTES]
 
     def probe_runner(command: list[str]) -> subprocess.CompletedProcess[str]:
-        assert "-skip_frame" in command
-        return subprocess.CompletedProcess(command, 0, stdout="0.0\n2.0\n4.0\n", stderr="")
+        assert "-skip_frame" not in command
+        assert command[command.index("-show_entries") + 1] == "packet=pts_time,flags"
+        return probe_result(command, keyframes=[0.0, 2.0, 4.0], last_packet=5.0)
 
     def factory(command: list[str]) -> SuccessFfmpeg:
         commands.append(command)
@@ -164,7 +178,7 @@ def test_slide_detection_falls_back_to_nonref_when_keyframes_are_sparse() -> Non
     commands: list[list[str]] = []
 
     def probe_runner(command: list[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(command, 0, stdout="0.0\n45.0\n", stderr="")
+        return probe_result(command, keyframes=[0.0, 45.0], last_packet=50.0)
 
     def factory(command: list[str]) -> SuccessFfmpeg:
         commands.append(command)
@@ -178,18 +192,49 @@ def test_slide_detection_falls_back_to_nonref_when_keyframes_are_sparse() -> Non
     )
 
     assert commands[0][commands[0].index("-skip_frame") + 1] == "nonref"
+    assert "-threads" not in commands[0]
 
 
 def test_should_use_keyframe_only_handles_errors_and_single_keyframe() -> None:
     assert not _should_use_keyframe_only(
         Path("one.mp4"),
         2.0,
-        probe_runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout="0.0\n", stderr=""),
+        probe_runner=lambda cmd: probe_result(cmd, keyframes=[0.0], last_packet=1.0),
     )
     assert not _should_use_keyframe_only(
         Path("err.mp4"),
         2.0,
         probe_runner=lambda _cmd: (_ for _ in ()).throw(subprocess.TimeoutExpired("ffprobe", 10)),
+    )
+
+
+def test_keyframe_probe_ignores_non_key_packets() -> None:
+    # Packets arrive every 0.1 s, but keyframes are 60 s apart: full decoding is required.
+    assert not _should_use_keyframe_only(
+        Path("screen.mp4"),
+        2.0,
+        probe_runner=lambda cmd: probe_result(cmd, keyframes=[0.0, 60.0], last_packet=61.0),
+    )
+
+
+def test_keyframe_probe_requires_gaps_close_to_the_sampling_interval() -> None:
+    assert _should_use_keyframe_only(
+        Path("phone.mp4"),
+        2.0,
+        probe_runner=lambda cmd: probe_result(cmd, keyframes=[0.0, 3.0, 6.0], last_packet=8.0),
+    )
+    assert not _should_use_keyframe_only(
+        Path("gop4.mp4"),
+        2.0,
+        probe_runner=lambda cmd: probe_result(cmd, keyframes=[0.0, 4.0, 8.0], last_packet=10.0),
+    )
+
+
+def test_keyframe_probe_counts_the_gap_after_the_last_keyframe() -> None:
+    assert not _should_use_keyframe_only(
+        Path("tail.mp4"),
+        2.0,
+        probe_runner=lambda cmd: probe_result(cmd, keyframes=[0.0, 2.0, 4.0], last_packet=30.0),
     )
 
 

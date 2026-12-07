@@ -99,10 +99,36 @@ def test_camplusplus_embedder_clamps_relu_pads_short_frames_and_restores_order()
     embeddings = embedder.extract(fbanks)
 
     assert embeddings.shape == (4, EMBEDDING_DIM)
-    assert recorded_shapes == [(2, MIN_TRACED_FRAMES, 80), (2, 150, 80)]
+    assert recorded_shapes == [(2, MIN_TRACED_FRAMES, 80), (1, 50, 80), (1, 150, 80)]
     np.testing.assert_allclose(embeddings[:, 0], [3.0, 1.0, 0.0, 2.0])
     # Negative values from pre-ReLU BatchNorm1d are clamped to 0.0 for Senko compatibility.
     np.testing.assert_array_equal(embeddings[:, 1], np.zeros(4, dtype=np.float32))
+
+
+def test_camplusplus_embedding_does_not_depend_on_batch_neighbours() -> None:
+    class MeanPoolingSession:
+        """Pools over time like CAM++ statistics pooling, so padding frames would leak in."""
+
+        def get_inputs(self):
+            return [type("Input", (), {"name": "x"})()]
+
+        def get_outputs(self):
+            return [type("Output", (), {"name": "embedding"})()]
+
+        def run(self, _outputs, inputs):
+            batch = inputs["x"]
+            out = np.zeros((batch.shape[0], EMBEDDING_DIM), dtype=np.float32)
+            out[:, 0] = batch.mean(axis=1)[:, 0]
+            return [out]
+
+    short = np.full((40, 80), 2.0, dtype=np.float32)
+    long = np.full((148, 80), 1.0, dtype=np.float32)
+
+    alone = CamPlusPlusEmbedder(session=MeanPoolingSession(), device="cpu", batch_size=4)
+    batched = CamPlusPlusEmbedder(session=MeanPoolingSession(), device="cpu", batch_size=64)
+
+    assert alone.extract([short])[0, 0] == 2.0
+    assert batched.extract([short, long, long, long])[0, 0] == 2.0
 
 
 def test_camplusplus_embedder_rejects_non_finite_and_handles_empty() -> None:

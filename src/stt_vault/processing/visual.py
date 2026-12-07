@@ -1,3 +1,4 @@
+import itertools
 import json
 import logging
 import math
@@ -21,8 +22,9 @@ FRAME_HEIGHT = 18
 FRAME_BYTES = FRAME_WIDTH * FRAME_HEIGHT
 THUMB_WIDTH = 160
 THUMB_HEIGHT = 90
-KEYFRAME_GAP_FALLBACK_FACTOR = 10.0
-MIN_KEYFRAME_GAP_FALLBACK_SECONDS = 30.0
+# Keyframe-only decoding sees a slide change only at the next keyframe, so it is used only when
+# keyframes are about as dense as the sampling grid and detection stays as precise as full decoding.
+KEYFRAME_GAP_FALLBACK_FACTOR = 1.5
 _KEYFRAME_PROBE_TIMEOUT_SECONDS = 10
 logger = logging.getLogger(__name__)
 
@@ -60,7 +62,10 @@ def _should_use_keyframe_only(
     *,
     probe_runner: ProbeRunner | None = None,
 ) -> bool:
-    """Return True when keyframes are dense enough to avoid full video decoding."""
+    """Return True when keyframes are dense enough to avoid full video decoding.
+
+    Packet listing does not decode, so keyframes are identified by the ``K`` packet flag.
+    """
     runner = probe_runner or _run_probe_command
     command = [
         "ffprobe",
@@ -68,12 +73,10 @@ def _should_use_keyframe_only(
         "error",
         "-select_streams",
         "v:0",
-        "-skip_frame",
-        "nokey",
         "-show_entries",
-        "packet=pts_time",
+        "packet=pts_time,flags",
         "-of",
-        "csv=p=0",
+        "compact=p=0",
         str(media_path),
     ]
     try:
@@ -81,27 +84,27 @@ def _should_use_keyframe_only(
     except (OSError, subprocess.SubprocessError):
         return False
 
-    timestamps: list[float] = []
+    keyframe_times: list[float] = []
+    last_packet_time: float | None = None
     for line in (result.stdout or "").splitlines():
-        token = line.strip().rstrip(",")
-        if not token:
-            continue
+        fields = dict(item.partition("=")[::2] for item in line.strip().split("|"))
         try:
-            value = float(token)
+            value = float(fields.get("pts_time", ""))
         except ValueError:
             continue
-        if math.isfinite(value):
-            timestamps.append(value)
+        if not math.isfinite(value):
+            continue
+        last_packet_time = value if last_packet_time is None else max(last_packet_time, value)
+        if "K" in fields.get("flags", ""):
+            keyframe_times.append(value)
 
-    if len(timestamps) < 2:
+    if len(keyframe_times) < 2 or last_packet_time is None:
         return False
 
-    timestamps.sort()
-    max_allowed_gap = max(
-        MIN_KEYFRAME_GAP_FALLBACK_SECONDS,
-        KEYFRAME_GAP_FALLBACK_FACTOR * sample_interval_seconds,
-    )
-    max_gap = max(timestamps[idx] - timestamps[idx - 1] for idx in range(1, len(timestamps)))
+    keyframe_times.sort()
+    keyframe_times.append(last_packet_time)
+    max_allowed_gap = KEYFRAME_GAP_FALLBACK_FACTOR * sample_interval_seconds
+    max_gap = max(later - earlier for earlier, later in itertools.pairwise(keyframe_times))
     return max_gap <= max_allowed_gap
 
 
@@ -137,16 +140,18 @@ def detect_slide_changes(
     else:
         use_keyframes = keyframe_only
 
-    skip_mode = "nokey" if use_keyframes else "nonref"
+    if use_keyframes:
+        # Keyframe-only decoding gains nothing from frame threads.
+        decoder_options = ["-threads", "1", "-skip_frame", "nokey"]
+    else:
+        # Full decoding keeps ffmpeg's automatic decoder thread count.
+        decoder_options = ["-skip_frame", "nonref"]
     command = [
         "ffmpeg",
         "-hide_banner",
         "-loglevel",
         "error",
-        "-threads",
-        "1",
-        "-skip_frame",
-        skip_mode,
+        *decoder_options,
         "-i",
         str(media_path),
         "-an",

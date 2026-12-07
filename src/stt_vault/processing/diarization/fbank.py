@@ -100,18 +100,24 @@ def generate_subsegments(
     segment_duration: float = SEGMENT_DURATION_SECONDS,
     shift: float = SEGMENT_SHIFT_SECONDS,
 ) -> tuple[list[VadSegment], list[int]]:
-    """Split VAD speech regions into overlapping 1.5 s windows with 0.6 s stride."""
+    """Split VAD speech regions into overlapping 1.5 s windows with 0.6 s stride.
+
+    Every window stays inside its region: the last window ends at the region end, and a region
+    shorter than one window becomes a single shorter window rather than borrowing audio from
+    before the region, which may belong to another speaker.
+    """
     subsegments: list[VadSegment] = []
     region_indices: list[int] = []
     for region_index, (start, end) in enumerate(vad_segments):
-        sub_start = float(start)
+        region_start = float(start)
+        sub_start = region_start
         region_end = float(end)
         while sub_start + segment_duration < region_end:
             subsegments.append((sub_start, sub_start + segment_duration))
             region_indices.append(region_index)
             sub_start += shift
         if sub_start < region_end:
-            sub_start = max(0.0, min(region_end - segment_duration, sub_start))
+            sub_start = max(region_start, min(region_end - segment_duration, sub_start))
             subsegments.append((sub_start, region_end))
             region_indices.append(region_index)
     return subsegments, region_indices

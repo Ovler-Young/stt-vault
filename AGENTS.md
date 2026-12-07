@@ -7,8 +7,10 @@ Backend supports Python >=3.11,<3.14 with `uv`. Run:
 ```sh
 uv run --extra dev ruff format --check .
 uv run --extra dev ruff check .
-uv run --extra dev pytest -q
+uv run --extra cpu --extra dev pytest -q
 ```
+
+The `cpu` extra installs ONNX Runtime; without it the diarization model tests are skipped.
 
 Frontend lives in `web/`, uses pnpm 11 and Node 22, and is checked with:
 

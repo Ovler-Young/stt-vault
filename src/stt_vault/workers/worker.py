@@ -7,7 +7,7 @@ from typing import Protocol
 from stt_vault.core.config import Settings
 from stt_vault.core.models.records import AssetRecord, ErrorRecord, ExportPaths, TranscriptSegment
 from stt_vault.persistence.workspace.worker_repository import SqliteWorkerRepository
-from stt_vault.processing.diarization import DiarizerManager, senko_diarizer_factory
+from stt_vault.processing.diarization import DiarizerManager, onnx_diarizer_factory
 
 from .worker_completion import CompletionStage
 from .worker_exports import TranscriptExportStage, VisualEventStage
@@ -36,7 +36,10 @@ def create_diarizer(settings: Settings) -> DiarizerManager:
     return DiarizerManager(
         device=settings.senko_device,
         idle_timeout_seconds=settings.diarizer_idle_timeout_seconds,
-        diarizer_factory=senko_diarizer_factory(settings.clustering_max_memory_mb),
+        diarizer_factory=onnx_diarizer_factory(
+            settings.clustering_max_memory_mb,
+            models_dir=getattr(settings, "diarization_models_dir", None),
+        ),
     )
 
 

@@ -4,7 +4,7 @@ Private speech-to-text vault for speaker-aware transcripts.
 
 STT Vault combines:
 
-- Senko speaker diarization
+- ONNX-based speaker diarization (Silero sequence VAD + CAM++ embeddings)
 - OpenAI audio transcription
 - Persistent speaker identity matching by centroid similarity, anchored by the speakers you confirm
 - A single-port web UI and API
@@ -75,7 +75,9 @@ Important optional settings:
 - `OPENAI_TRANSCRIBE_PROMPT`: prompt sent to supported transcription models
 - `OPENAI_CONCURRENCY`: concurrent transcription requests
 - `DIARIZATION_CONCURRENCY`: concurrent local diarization jobs, usually `1` on CPU
-- `DIARIZER_IDLE_TIMEOUT_SECONDS`: unload the in-process Senko diarizer after idle time
+- `DIARIZER_IDLE_TIMEOUT_SECONDS`: unload the in-process ONNX diarizer after idle time
+- `DIARIZATION_MODELS_DIR`: directory containing pre-verified `silero_vad_16k_sequence.onnx` and `3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx` models (set to `/app/models` in container builds; falls back to `${XDG_CACHE_HOME}/stt-vault/models` when unset)
+- `SENKO_DEVICE`: execution device for speaker embedding inference (`auto`, `cpu`, or `cuda`; setting name kept for backwards compatibility)
 - `CLUSTERING_MAX_MEMORY_MB`: peak memory for speaker clustering (default `512`, about 5,600
   embedding windows). Longer recordings are clustered in consecutive chunks that fit, then merged
 - `SPEAKER_SIMILARITY_THRESHOLD`: similarity threshold for speaker identity matching. Once you have
@@ -127,7 +129,7 @@ Run the repository checks with:
 ```sh
 uv run --extra dev ruff format --check .
 uv run --extra dev ruff check .
-uv run --extra dev pytest -q
+uv run --extra cpu --extra dev pytest -q
 pnpm --dir web format
 pnpm --dir web lint
 pnpm --dir web test
@@ -154,4 +156,4 @@ backend test suite are the configured backend quality checks.
 
 ## Notes
 
-Senko remains an external dependency managed by `DiarizerManager`. The worker keeps one warm `Diarizer` instance per process and calls its `diarize` API. After construction, STT Vault replaces some Senko internals on that instance: when Senko uses Silero VAD it swaps in Silero's sequence model split across cores, on CPU it freezes the CAM++ embedding model with TorchScript, and on every device it uses a partial eigensolver and routes every recording length to spectral clustering, chunked to stay within `CLUSTERING_MAX_MEMORY_MB`. Each replacement checks for the Senko attributes it needs and keeps Senko's own behavior if they are missing, so upgrade the pinned Senko revision with care.
+Speaker diarization runs natively on ONNX Runtime inside `src/stt_vault/processing/diarization/` without PyTorch, Senko, or scikit-learn. `DiarizerManager` keeps one warm `OnnxDiarizer` instance per worker process: Silero v6.3 sequence VAD splits long audio across CPU cores, 80-bin Kaldi Fbank features are computed once per VAD speech region with SciPy PocketFFT and sliced per window, CAM++ speaker embeddings run through ONNX Runtime with length-sorted batching and trailing-ReLU normalization to stay compatible with existing 192-d speaker centroids, and speaker clustering uses LAPACK's subset eigensolver (`ChunkedSpectralClustering` within `CLUSTERING_MAX_MEMORY_MB`) with NumPy K-Means++. Video slide-change detection decodes keyframes when keyframe intervals are dense and falls back to non-reference frame skipping when keyframes are sparse.

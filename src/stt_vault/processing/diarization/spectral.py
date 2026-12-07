@@ -1,27 +1,13 @@
-"""Spectral clustering for every recording length, with a partial eigensolver.
+"""Spectral clustering for every recording length, with a partial eigensolver."""
 
-Senko switches recordings of 20 minutes or longer to UMAP+HDBSCAN, which drops speakers with less
-than ~20 s of speech and is not reproducible run to run. STT Vault instead uses Senko's spectral
-clusterer everywhere, with a 30-speaker search window and chunking to stay within a memory budget.
+from __future__ import annotations
 
-Senko's ``SpectralCluster.get_spec_embs`` runs ``np.linalg.eigh`` on the full N x N Laplacian,
-but only the smallest ``max_num_spks + 1`` eigenpairs are ever read: the eigengap search looks at
-those eigenvalues and the clustering embedding keeps at most ``max_num_spks`` eigenvectors.
-LAPACK's subset driver returns exactly those eigenpairs, so for any graph that is not degenerate
-the speaker count and labels stay the same while the step that dominates clustering time for long
-recordings gets several times faster.
-A degenerate graph whose speaker count is decided by rounding noise is handed back to Senko.
-"""
-
-import logging
 import math
 from collections.abc import Callable
 from typing import Protocol
 
 import numpy as np
 from scipy.linalg import eigh
-
-logger = logging.getLogger(__name__)
 
 
 class SenkoSpectralCluster(Protocol):
@@ -37,11 +23,15 @@ type FullSolver = Callable[[np.ndarray, int | None], SpectralEmbeddings]
 
 # Relative size below which the largest eigengap is rounding noise. That happens only when every
 # inspected eigenvalue is numerically zero (more disconnected graph components than the speaker
-# limit); Senko's pick is then decided by LAPACK rounding, so defer to its own solver to keep it.
-# Senko's Laplacian is float32, whose "zero" eigenvalues sit near 1e-7, so the floor scales with
-# the precision the solver runs in.
+# limit); defer to the full solver so ties follow LAPACK's deterministic ordering.
 _DEGENERATE_GAP_RTOL = 1e-9
 _DEGENERATE_GAP_EPS_FACTOR = 100
+
+MAX_SPEAKERS = 30
+# Similarity, pruned, symmetrized, and Laplacian N x N float32 matrices (~16.1-16.8 bytes/pair).
+SPECTRAL_BYTES_PER_PAIR = 17
+DEFAULT_CLUSTERING_MAX_MEMORY_MB = 512
+MIN_CHUNK_EMBEDDINGS = 500
 
 
 def _degenerate_gap_tolerance(laplacian: np.ndarray) -> float:
@@ -57,7 +47,7 @@ def partial_spectral_embeddings(
     *,
     full_solver: FullSolver | None = None,
 ) -> SpectralEmbeddings:
-    """Drop-in replacement for ``SpectralCluster.get_spec_embs`` that skips unused eigenpairs."""
+    """Compute the smallest speaker-count eigenpairs of ``laplacian`` via LAPACK's subset driver."""
     if k_oracle is None:
         k_oracle = spectral_cluster.k
 
@@ -76,53 +66,219 @@ def partial_spectral_embeddings(
         lambda_gap_list = spectral_cluster.getEigenGaps(
             lambdas[spectral_cluster.min_num_spks - 1 : spectral_cluster.max_num_spks + 1]
         )
-        if full_solver is not None and max(lambda_gap_list, default=0.0) <= (
-            _degenerate_gap_tolerance(laplacian)
-        ):
-            return full_solver(laplacian, k_oracle)
-        num_of_spk = int(np.argmax(lambda_gap_list)) + spectral_cluster.min_num_spks
+        if not lambda_gap_list:
+            num_of_spk = spectral_cluster.min_num_spks
+        else:
+            if full_solver is not None and max(lambda_gap_list) <= _degenerate_gap_tolerance(
+                laplacian
+            ):
+                return full_solver(laplacian, k_oracle)
+            num_of_spk = int(np.argmax(lambda_gap_list)) + spectral_cluster.min_num_spks
 
     return eig_vecs[:, :num_of_spk], num_of_spk
 
 
-_REQUIRED_ATTRIBUTES = ("get_spec_embs", "getEigenGaps", "min_num_spks", "max_num_spks", "k")
+def _cosine_similarity_matrix(embeddings: np.ndarray) -> np.ndarray:
+    arr = np.asarray(embeddings, dtype=np.float32)
+    norms = np.linalg.norm(arr, axis=1, keepdims=True).clip(min=1e-12)
+    normalized = arr / norms
+    return normalized @ normalized.T
 
 
-def install_partial_eigensolver(diarizer: object) -> bool:
-    """Patch a Senko diarizer's spectral clusterer in place; keep Senko's solver if it changed."""
-    common_clustering = getattr(diarizer, "spectral_cluster", None)
-    spectral_cluster = getattr(common_clustering, "cluster", None)
-    if spectral_cluster is None or not all(
-        hasattr(spectral_cluster, name) for name in _REQUIRED_ATTRIBUTES
-    ):
-        logger.warning(
-            "Senko spectral clusterer not recognized; keeping its full eigensolver",
-            extra={"event_name": "diarization.spectral_patch_skipped"},
+def kmeans_plus_plus(
+    points: np.ndarray,
+    k: int,
+    *,
+    n_init: int = 10,
+    max_iter: int = 300,
+    tol: float = 1e-4,
+    seed: int = 0,
+) -> np.ndarray:
+    """Deterministic NumPy K-Means++ clustering for spectral embeddings."""
+    x = np.asarray(points, dtype=np.float64)
+    n_samples = x.shape[0]
+    if n_samples == 0:
+        return np.empty(0, dtype=int)
+    if k <= 1:
+        return np.zeros(n_samples, dtype=int)
+    if k >= n_samples:
+        return np.arange(n_samples, dtype=int)
+
+    rng = np.random.default_rng(seed)
+    x_norm_sq = np.sum(x * x, axis=1)
+    tol_scaled = tol * float(np.mean(np.var(x, axis=0))) if x.shape[1] > 0 else tol
+    best_inertia = float("inf")
+    best_labels = np.zeros(n_samples, dtype=int)
+
+    for _ in range(max(1, n_init)):
+        centers = np.empty((k, x.shape[1]), dtype=np.float64)
+        centers[0] = x[int(rng.integers(n_samples))]
+        closest_sq = np.sum((x - centers[0]) ** 2, axis=1)
+
+        for c in range(1, k):
+            total = float(closest_sq.sum())
+            if not math.isfinite(total) or total <= 0.0:
+                centers[c] = x[int(rng.integers(n_samples))]
+            else:
+                cdf = np.cumsum(closest_sq / total)
+                cdf[-1] = 1.0
+                idx = min(n_samples - 1, int(np.searchsorted(cdf, rng.random(), side="right")))
+                centers[c] = x[idx]
+            dist_sq = np.sum((x - centers[c]) ** 2, axis=1)
+            closest_sq = np.minimum(closest_sq, dist_sq)
+
+        labels = np.zeros(n_samples, dtype=int)
+        min_dists = closest_sq
+        for _ in range(max_iter):
+            c_norm_sq = np.sum(centers * centers, axis=1)
+            dists = x_norm_sq[:, None] + c_norm_sq[None, :] - 2.0 * (x @ centers.T)
+            np.maximum(dists, 0.0, out=dists)
+            labels = np.argmin(dists, axis=1)
+            min_dists = dists[np.arange(n_samples), labels]
+
+            new_centers = np.empty_like(centers)
+            for j in range(k):
+                members = labels == j
+                if np.any(members):
+                    new_centers[j] = x[members].mean(axis=0)
+                else:
+                    farthest = int(np.argmax(min_dists))
+                    new_centers[j] = x[farthest]
+                    min_dists[farthest] = -1.0
+
+            shift = float(np.sum((new_centers - centers) ** 2))
+            centers = new_centers
+            if shift <= tol_scaled:
+                break
+
+        inertia = float(np.sum(np.maximum(min_dists, 0.0)))
+        if inertia < best_inertia:
+            best_inertia = inertia
+            best_labels = labels.copy()
+
+    return best_labels
+
+
+def _filter_minor_clusters(
+    labels: np.ndarray, embeddings: np.ndarray, min_cluster_size: int
+) -> np.ndarray:
+    cset = np.unique(labels)
+    csize = np.array([(labels == label).sum() for label in cset])
+    minor_idx = np.where(csize < min_cluster_size)[0]
+    if len(minor_idx) == 0:
+        return labels
+
+    major_idx = np.where(csize >= min_cluster_size)[0]
+    if len(major_idx) == 0:
+        return np.zeros_like(labels)
+
+    minor_cset = set(cset[minor_idx].tolist())
+    major_cset = cset[major_idx]
+    major_centers = np.stack([embeddings[labels == label].mean(axis=0) for label in major_cset])
+    major_centers /= np.linalg.norm(major_centers, axis=1, keepdims=True).clip(min=1e-12)
+
+    updated = labels.copy()
+    for i, label in enumerate(labels):
+        if int(label) in minor_cset:
+            vec = embeddings[i]
+            vec_norm = float(np.linalg.norm(vec))
+            sims = (vec / max(vec_norm, 1e-12)) @ major_centers.T
+            updated[i] = major_cset[int(np.argmax(sims))]
+    return updated
+
+
+def _merge_by_cosine(labels: np.ndarray, embeddings: np.ndarray, threshold: float) -> np.ndarray:
+    if not (0.0 < threshold <= 1.0):
+        raise ValueError("mer_cos threshold must be in (0, 1]")
+    updated = labels.copy()
+    while True:
+        cset = np.unique(updated)
+        if len(cset) <= 1:
+            return updated
+        centers = np.stack([embeddings[updated == label].mean(axis=0) for label in cset])
+        affinity = _cosine_similarity_matrix(centers)
+        np.fill_diagonal(affinity, -np.inf)
+        i, j = np.unravel_index(int(np.argmax(affinity)), affinity.shape)
+        if float(affinity[i, j]) < threshold:
+            return updated
+        updated[updated == cset[j]] = cset[i]
+
+
+class SpectralClusterer:
+    """Self-contained spectral clustering with eigengap speaker counting and cosine merge."""
+
+    def __init__(
+        self,
+        *,
+        min_num_spks: int = 1,
+        max_num_spks: int = MAX_SPEAKERS,
+        pval: float = 0.012,
+        min_pnum: int = 6,
+        min_cluster_size: int = 4,
+        mer_cos: float | None = 0.875,
+        cluster_line: int = 10,
+        oracle_num: int | None = None,
+    ) -> None:
+        self.min_num_spks = min_num_spks
+        self.max_num_spks = max_num_spks
+        self.pval = pval
+        self.min_pnum = min_pnum
+        self.min_cluster_size = min_cluster_size
+        self.mer_cos = mer_cos
+        self.cluster_line = cluster_line
+        self.k = oracle_num
+        self.cluster = self
+
+    def __call__(self, embeddings: np.ndarray) -> np.ndarray:
+        if embeddings.ndim != 2:
+            raise ValueError(f"Expected 2-D embeddings array, got shape {embeddings.shape}")
+        if embeddings.shape[0] < self.cluster_line:
+            return np.zeros(embeddings.shape[0], dtype=int)
+
+        sim_mat = _cosine_similarity_matrix(embeddings)
+        pruned = self.p_pruning(sim_mat)
+        sym = 0.5 * (pruned + pruned.T)
+        laplacian = self.get_laplacian(sym)
+        spec_embs, num_of_spk = partial_spectral_embeddings(
+            self, laplacian, full_solver=self.get_spec_embs
         )
-        return False
+        labels = kmeans_plus_plus(spec_embs, num_of_spk, seed=0)
+        labels = _filter_minor_clusters(labels, embeddings, self.min_cluster_size)
+        if self.mer_cos is not None:
+            labels = _merge_by_cosine(labels, embeddings, self.mer_cos)
+        return labels
 
-    full_solver: FullSolver = spectral_cluster.get_spec_embs
+    def p_pruning(self, affinity: np.ndarray, pval: float | None = None) -> np.ndarray:
+        cutoff = self.pval if pval is None else pval
+        n_rows = affinity.shape[0]
+        n_elems = min(int((1.0 - cutoff) * n_rows), n_rows - self.min_pnum)
+        if n_elems <= 0:
+            return affinity
+        for i in range(n_rows):
+            low_indices = np.argpartition(affinity[i], n_elems - 1)[:n_elems]
+            affinity[i, low_indices] = 0.0
+        return affinity
 
-    def get_spec_embs(laplacian: np.ndarray, k_oracle: int | None = None) -> SpectralEmbeddings:
-        return partial_spectral_embeddings(
-            spectral_cluster, laplacian, k_oracle, full_solver=full_solver
-        )
+    def get_laplacian(self, affinity: np.ndarray) -> np.ndarray:
+        np.fill_diagonal(affinity, 0.0)
+        degree = np.sum(np.abs(affinity), axis=1)
+        return np.diag(degree) - affinity
 
-    spectral_cluster.get_spec_embs = get_spec_embs
-    return True
+    def get_spec_embs(
+        self, laplacian: np.ndarray, k_oracle: int | None = None
+    ) -> SpectralEmbeddings:
+        if k_oracle is None:
+            k_oracle = self.k
+        lambdas, eig_vecs = np.linalg.eigh(laplacian)
+        if k_oracle is not None:
+            num_of_spk = k_oracle
+        else:
+            gaps = self.getEigenGaps(lambdas[self.min_num_spks - 1 : self.max_num_spks + 1])
+            num_of_spk = int(np.argmax(gaps)) + self.min_num_spks if gaps else self.min_num_spks
+        return eig_vecs[:, :num_of_spk], num_of_spk
 
-
-# Senko's default of 15 makes the eigengap search collapse (to as few as one speaker) once a
-# recording has more speakers than that; 30 keeps large meetings countable at negligible cost.
-MAX_SPEAKERS = 30
-# Peak memory of Senko's spectral step, measured with tracemalloc from N = 500 to 4000: the
-# similarity, pruned, symmetrized and Laplacian N x N float32 matrices come to ~16.1-16.8 bytes
-# per embedding pair. Rounded up for LAPACK workspace.
-SPECTRAL_BYTES_PER_PAIR = 17
-DEFAULT_CLUSTERING_MAX_MEMORY_MB = 512
-# Below this a chunk holds only minutes of speech, and per-chunk speaker clusters get too small
-# for the cross-chunk merge to rejoin reliably.
-MIN_CHUNK_EMBEDDINGS = 500
+    def getEigenGaps(self, eig_vals: np.ndarray) -> list[float]:  # noqa: N802
+        return [float(eig_vals[i + 1]) - float(eig_vals[i]) for i in range(len(eig_vals) - 1)]
 
 
 def max_embeddings_for_memory(max_memory_mb: float) -> int:
@@ -131,14 +287,7 @@ def max_embeddings_for_memory(max_memory_mb: float) -> int:
 
 
 class ChunkedSpectralClustering:
-    """Senko ``CommonClustering`` wrapper that keeps the spectral problem within a memory budget.
-
-    Recordings with more embeddings than fit are split into consecutive chunks of at most
-    ``max_points`` windows. Each chunk is clustered on its own; the chunk-level speaker clusters
-    are then merged across chunks, most similar pair first, while their centroids' cosine
-    similarity reaches Senko's own same-speaker merge threshold (``mer_cos``). Every window keeps
-    the label of its chunk cluster, so nothing is sampled away.
-    """
+    """Clusterer wrapper that bounds spectral memory via consecutive chunks and centroid merging."""
 
     def __init__(self, clustering: Callable[[np.ndarray], np.ndarray], *, max_points: int) -> None:
         self.clustering = clustering
@@ -179,41 +328,27 @@ def _merge_clusters(sums: np.ndarray, threshold: float) -> np.ndarray:
         group[group == ids[right]] = ids[left]
 
 
-def use_spectral_for_all_lengths(
-    diarizer: object,
+def create_spectral_clustering(
     *,
     max_speakers: int = MAX_SPEAKERS,
     max_memory_mb: float = DEFAULT_CLUSTERING_MAX_MEMORY_MB,
-) -> bool:
-    """Route Senko's long-recording UMAP+HDBSCAN path to memory-bounded spectral clustering."""
-    common_clustering = getattr(diarizer, "spectral_cluster", None)
-    spectral_cluster = getattr(common_clustering, "cluster", None)
-    if (
-        common_clustering is None
-        or not hasattr(spectral_cluster, "max_num_spks")
-        or not hasattr(diarizer, "umap_hdbscan_cluster")
-    ):
-        logger.warning(
-            "Senko clusterers not recognized; keeping its clustering selection",
-            extra={"event_name": "diarization.spectral_routing_skipped"},
-        )
-        return False
-
-    spectral_cluster.max_num_spks = max_speakers
-    chunked = ChunkedSpectralClustering(
-        common_clustering, max_points=max_embeddings_for_memory(max_memory_mb)
-    )
-    diarizer.spectral_cluster = chunked
-    diarizer.umap_hdbscan_cluster = chunked
-    return True
+    mer_cos: float = 0.875,
+) -> ChunkedSpectralClustering:
+    """Construct memory-bounded spectral clustering with Senko-compatible parameters."""
+    base = SpectralClusterer(max_num_spks=max_speakers, mer_cos=mer_cos)
+    return ChunkedSpectralClustering(base, max_points=max_embeddings_for_memory(max_memory_mb))
 
 
 __all__ = [
+    "ChunkedSpectralClustering",
     "DEFAULT_CLUSTERING_MAX_MEMORY_MB",
     "MAX_SPEAKERS",
-    "ChunkedSpectralClustering",
+    "MIN_CHUNK_EMBEDDINGS",
+    "SPECTRAL_BYTES_PER_PAIR",
+    "SenkoSpectralCluster",
+    "SpectralClusterer",
+    "create_spectral_clustering",
+    "kmeans_plus_plus",
     "max_embeddings_for_memory",
-    "install_partial_eigensolver",
     "partial_spectral_embeddings",
-    "use_spectral_for_all_lengths",
 ]

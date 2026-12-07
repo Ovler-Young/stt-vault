@@ -37,7 +37,7 @@ jobs:
           uv run --extra dev ruff check .
 
       - name: Test backend
-        run: uv run --extra dev pytest -q
+        run: uv run --extra cpu --extra dev pytest -q
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v4

@@ -2,6 +2,7 @@ import threading
 import time
 from collections.abc import Mapping, Sequence
 from functools import partial
+from pathlib import Path
 from typing import cast
 
 import numpy as np
@@ -11,39 +12,35 @@ from stt_vault.core.models.api import DiarizationResult, JsonValue
 from stt_vault.core.models.records import KnownSpeaker, SpeakerExemplar, SpeakerMatch
 
 from .contracts import DiarizationProvider, DiarizerFactory
-from .embeddings import optimize_cpu_embedding_model, warm_accelerator_embedding_model
 from .instrumentation import current_rss_mb
-from .spectral import (
-    DEFAULT_CLUSTERING_MAX_MEMORY_MB,
-    install_partial_eigensolver,
-    use_spectral_for_all_lengths,
-)
-from .vad import install_sequence_vad
+from .pipeline import OnnxDiarizer
+from .spectral import DEFAULT_CLUSTERING_MAX_MEMORY_MB
 
 
-def _create_senko_diarizer(
-    device: str, *, clustering_max_memory_mb: float = DEFAULT_CLUSTERING_MAX_MEMORY_MB
+def _create_onnx_diarizer(
+    device: str,
+    *,
+    clustering_max_memory_mb: float = DEFAULT_CLUSTERING_MAX_MEMORY_MB,
+    models_dir: Path | None = None,
 ) -> DiarizationProvider:
-    if device in {"auto", "cpu"}:
-        import torch
-
-        if device == "cpu" or not torch.cuda.is_available():
-            torch.backends.nnpack.set_flags(False)
-    from senko import Diarizer
-
-    # Senko's own warmup also runs UMAP+HDBSCAN, which STT Vault replaces with spectral clustering.
-    diarizer = Diarizer(device=device, warmup=False, quiet=True)
-    install_sequence_vad(diarizer)
-    optimize_cpu_embedding_model(diarizer)
-    warm_accelerator_embedding_model(diarizer)
-    install_partial_eigensolver(diarizer)
-    use_spectral_for_all_lengths(diarizer, max_memory_mb=clustering_max_memory_mb)
-    return diarizer
+    return OnnxDiarizer(
+        device=device,
+        clustering_max_memory_mb=clustering_max_memory_mb,
+        models_dir=models_dir,
+    )
 
 
-def senko_diarizer_factory(clustering_max_memory_mb: float) -> DiarizerFactory:
-    """Senko factory whose speaker clustering stays within ``clustering_max_memory_mb``."""
-    return partial(_create_senko_diarizer, clustering_max_memory_mb=clustering_max_memory_mb)
+def onnx_diarizer_factory(
+    clustering_max_memory_mb: float,
+    *,
+    models_dir: Path | None = None,
+) -> DiarizerFactory:
+    """Return an ONNX diarizer factory bounded by ``clustering_max_memory_mb``."""
+    return partial(
+        _create_onnx_diarizer,
+        clustering_max_memory_mb=clustering_max_memory_mb,
+        models_dir=models_dir,
+    )
 
 
 class DiarizerManager:
@@ -52,7 +49,7 @@ class DiarizerManager:
         *,
         device: str,
         idle_timeout_seconds: int,
-        diarizer_factory: DiarizerFactory = _create_senko_diarizer,
+        diarizer_factory: DiarizerFactory = _create_onnx_diarizer,
     ) -> None:
         self.device = device
         self.idle_timeout_seconds = idle_timeout_seconds
@@ -69,7 +66,7 @@ class DiarizerManager:
             result: DiarizationResult | None = None
             rss_before = current_rss_mb()
             start = time.perf_counter()
-            provider_result = diarizer.diarize(wav_path, generate_colors=True)
+            provider_result = diarizer.diarize(wav_path, generate_colors=False)
             elapsed = time.perf_counter() - start
             if provider_result is not None:
                 result = _validate_provider_result(provider_result)

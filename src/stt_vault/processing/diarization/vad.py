@@ -1,42 +1,265 @@
-"""Block-level, multi-core Silero VAD for Senko's CPU path.
+"""Pure ONNX Runtime Silero sequence VAD split across CPU cores for long audio."""
 
-Senko's CPU VAD runs Silero's streaming model, which makes one model call per 32 ms frame from a
-Python loop. silero-vad 6.3 ships a sequence ONNX export of the same network that processes up to
-512 frames per call and yields bit-exact per-frame probabilities, which then go through the same
-timestamp state machine.
+from __future__ import annotations
 
-That model is single-threaded, so recordings of at least two ``PARALLEL_CHUNK_SECONDS`` chunks are
-also split across CPU cores. Each chunk starts from fresh LSTM state warmed up on the preceding
-``WARMUP_SECONDS`` of audio. On a 64-minute meeting, probabilities only differed within the first
-minute after each chunk boundary, changing 1-2 of 1019 speech segments; shorter recordings take
-the exact single-stream path.
-"""
-
-import logging
 import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-logger = logging.getLogger(__name__)
+from .contracts import VadSegment
 
 SAMPLE_RATE = 16000
 FRAME_SAMPLES = 512
+CONTEXT_SAMPLES = 64
+DEFAULT_MAX_FRAMES = 512
 PARALLEL_CHUNK_SECONDS = 300
 WARMUP_SECONDS = 10
 MAX_VAD_WORKERS = 8
 
+_STATE_SHAPE = (1, 1, 128)
+
+
+def _to_float32_mono(audio: Any) -> np.ndarray:
+    arr = np.asarray(audio, dtype=np.float32)
+    while arr.ndim > 1 and arr.shape[0] == 1:
+        arr = arr[0]
+    if arr.ndim > 1:
+        raise ValueError("Audio must be 1-D mono PCM")
+    return np.ascontiguousarray(arr.reshape(-1))
+
+
+def frame_blocks(
+    audio: np.ndarray,
+    *,
+    frame_samples: int = FRAME_SAMPLES,
+    context_samples: int = CONTEXT_SAMPLES,
+    max_frames: int = DEFAULT_MAX_FRAMES,
+) -> Iterator[np.ndarray]:
+    """Yield ``(block_frames, context_samples + frame_samples)`` blocks matching Silero v6.3."""
+    if audio.size == 0:
+        return
+    frame_count = (audio.size + frame_samples - 1) // frame_samples
+    previous_context = np.zeros(context_samples, dtype=np.float32)
+    for first_frame in range(0, frame_count, max_frames):
+        block_frames = min(max_frames, frame_count - first_frame)
+        first_sample = first_frame * frame_samples
+        samples = audio[
+            first_sample : min(audio.size, (first_frame + block_frames) * frame_samples)
+        ]
+        frames = np.zeros((block_frames, frame_samples), dtype=np.float32)
+        frames.reshape(-1)[: samples.size] = samples
+
+        contexts = np.empty((block_frames, context_samples), dtype=np.float32)
+        contexts[0] = previous_context
+        if block_frames > 1:
+            contexts[1:] = frames[:-1, -context_samples:]
+        previous_context = frames[-1, -context_samples:].copy()
+        yield np.concatenate((contexts, frames), axis=1)
+
+
+class SequenceVadSession:
+    """Single-threaded ONNX Runtime wrapper around ``silero_vad_16k_sequence.onnx``."""
+
+    def __init__(
+        self,
+        model_path: str | Path,
+        *,
+        sampling_rate: int = SAMPLE_RATE,
+        max_frames: int = DEFAULT_MAX_FRAMES,
+    ) -> None:
+        if sampling_rate != SAMPLE_RATE:
+            raise ValueError(f"Unsupported sampling_rate {sampling_rate}; expected {SAMPLE_RATE}")
+        import onnxruntime as ort
+
+        options = ort.SessionOptions()
+        options.inter_op_num_threads = 1
+        options.intra_op_num_threads = 1
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        self.session = ort.InferenceSession(
+            str(model_path),
+            sess_options=options,
+            providers=["CPUExecutionProvider"],
+        )
+        self.sampling_rate = sampling_rate
+        self.max_frames = max_frames
+
+    def audio_forward(
+        self,
+        audio: np.ndarray,
+        sampling_rate: int = SAMPLE_RATE,
+        max_frames: int | None = None,
+    ) -> np.ndarray:
+        """Return 1-D float32 per-frame speech probabilities for 16 kHz mono audio."""
+        if sampling_rate != self.sampling_rate:
+            raise ValueError(
+                f"Unsupported sampling_rate {sampling_rate}; expected {self.sampling_rate}"
+            )
+        samples = _to_float32_mono(audio)
+        block_limit = self.max_frames if max_frames is None else max_frames
+        hidden = np.zeros(_STATE_SHAPE, dtype=np.float32)
+        cell = np.zeros(_STATE_SHAPE, dtype=np.float32)
+        probabilities: list[np.ndarray] = []
+        for block in frame_blocks(samples, max_frames=block_limit):
+            values, hidden, cell = self.session.run(
+                ["speech_probs", "hn", "cn"],
+                {"input": block, "h": hidden, "c": cell},
+            )
+            probabilities.append(values)
+        if not probabilities:
+            return np.zeros(0, dtype=np.float32)
+        return np.concatenate(probabilities).reshape(-1)
+
+
+def speech_timestamps_from_probs(
+    speech_probs: Sequence[float] | np.ndarray,
+    *,
+    threshold: float = 0.55,
+    sampling_rate: int = SAMPLE_RATE,
+    min_speech_duration_ms: int = 250,
+    max_speech_duration_s: float = float("inf"),
+    min_silence_duration_ms: int = 100,
+    speech_pad_ms: int = 30,
+    audio_length_samples: int | None = None,
+    neg_threshold: float | None = None,
+    min_silence_at_max_speech: int = 98,
+    use_max_poss_sil_at_max_speech: bool = True,
+) -> list[dict[str, int]]:
+    """Convert Silero per-frame speech probabilities into padded sample-coordinate segments."""
+    if sampling_rate != SAMPLE_RATE:
+        raise ValueError(f"Unsupported sampling_rate {sampling_rate}; expected {SAMPLE_RATE}")
+    window_size_samples = FRAME_SAMPLES
+    if audio_length_samples is None:
+        audio_length_samples = len(speech_probs) * window_size_samples
+
+    min_speech_samples = sampling_rate * min_speech_duration_ms / 1000
+    speech_pad_samples = sampling_rate * speech_pad_ms / 1000
+    max_speech_samples = (
+        sampling_rate * max_speech_duration_s - window_size_samples - 2 * speech_pad_samples
+    )
+    min_silence_samples = sampling_rate * min_silence_duration_ms / 1000
+    min_silence_samples_at_max_speech = sampling_rate * min_silence_at_max_speech / 1000
+
+    triggered = False
+    speeches: list[dict[str, int]] = []
+    current_speech: dict[str, int] = {}
+
+    if neg_threshold is None:
+        neg_threshold = max(threshold - 0.15, 0.01)
+    temp_end = 0
+    prev_end = next_start = 0
+    possible_ends: list[tuple[int, int]] = []
+
+    for i, speech_prob in enumerate(speech_probs):
+        cur_sample = window_size_samples * i
+
+        if (speech_prob >= threshold) and temp_end:
+            sil_dur = cur_sample - temp_end
+            if sil_dur > min_silence_samples_at_max_speech:
+                possible_ends.append((temp_end, sil_dur))
+            temp_end = 0
+            if next_start < prev_end:
+                next_start = cur_sample
+
+        if (speech_prob >= threshold) and not triggered:
+            triggered = True
+            current_speech["start"] = cur_sample
+            continue
+
+        if triggered and (cur_sample - current_speech["start"] > max_speech_samples):
+            if use_max_poss_sil_at_max_speech and possible_ends:
+                prev_end, dur = max(possible_ends, key=lambda item: item[1])
+                current_speech["end"] = prev_end
+                speeches.append(current_speech)
+                current_speech = {}
+                next_start = prev_end + dur
+
+                if next_start < prev_end + cur_sample:
+                    current_speech["start"] = next_start
+                else:
+                    triggered = False
+                prev_end = next_start = temp_end = 0
+                possible_ends = []
+            elif prev_end:
+                current_speech["end"] = prev_end
+                speeches.append(current_speech)
+                current_speech = {}
+                if next_start < prev_end:
+                    triggered = False
+                else:
+                    current_speech["start"] = next_start
+                prev_end = next_start = temp_end = 0
+                possible_ends = []
+            else:
+                current_speech["end"] = cur_sample
+                speeches.append(current_speech)
+                current_speech = {}
+                if temp_end or speech_prob < neg_threshold:
+                    triggered = False
+                else:
+                    current_speech["start"] = cur_sample
+                prev_end = next_start = temp_end = 0
+                possible_ends = []
+                continue
+
+        if (speech_prob < neg_threshold) and triggered:
+            if not temp_end:
+                temp_end = cur_sample
+            sil_dur_now = cur_sample - temp_end
+
+            if (
+                not use_max_poss_sil_at_max_speech
+                and sil_dur_now > min_silence_samples_at_max_speech
+            ):
+                prev_end = temp_end
+
+            if sil_dur_now < min_silence_samples:
+                continue
+            current_speech["end"] = temp_end
+            if (current_speech["end"] - current_speech["start"]) > min_speech_samples:
+                speeches.append(current_speech)
+            current_speech = {}
+            prev_end = next_start = temp_end = 0
+            triggered = False
+            possible_ends = []
+            continue
+
+    if current_speech and (audio_length_samples - current_speech["start"]) > min_speech_samples:
+        current_speech["end"] = audio_length_samples
+        speeches.append(current_speech)
+
+    for i, speech in enumerate(speeches):
+        if i == 0:
+            speech["start"] = int(max(0, speech["start"] - speech_pad_samples))
+        if i != len(speeches) - 1:
+            silence_duration = speeches[i + 1]["start"] - speech["end"]
+            if silence_duration < 2 * speech_pad_samples:
+                speech["end"] += int(silence_duration // 2)
+                speeches[i + 1]["start"] = int(
+                    max(0, speeches[i + 1]["start"] - silence_duration // 2)
+                )
+            else:
+                speech["end"] = int(min(audio_length_samples, speech["end"] + speech_pad_samples))
+                speeches[i + 1]["start"] = int(
+                    max(0, speeches[i + 1]["start"] - speech_pad_samples)
+                )
+        else:
+            speech["end"] = int(min(audio_length_samples, speech["end"] + speech_pad_samples))
+
+    return speeches
+
 
 class ParallelSequenceVad:
-    """Drop-in for Silero's ``get_speech_timestamps`` that spreads long audio over CPU cores."""
+    """Multi-core Silero sequence VAD that chunks long audio with LSTM warmup overlap."""
 
     def __init__(
         self,
         load_model: Callable[[], Any],
-        timestamps_from_probs: Callable[..., list[dict[str, Any]]],
+        timestamps_from_probs: Callable[..., list[dict[str, int]]],
         *,
         workers: int,
         chunk_seconds: float = PARALLEL_CHUNK_SECONDS,
@@ -44,12 +267,12 @@ class ParallelSequenceVad:
     ) -> None:
         self.load_model = load_model
         self.timestamps_from_probs = timestamps_from_probs
-        self.workers = workers
+        self.workers = max(1, workers)
         self.chunk_frames = max(1, int(chunk_seconds * SAMPLE_RATE / FRAME_SAMPLES))
         self.warmup_frames = int(warmup_seconds * SAMPLE_RATE / FRAME_SAMPLES)
         self.models: list[Any] = []
 
-    def __call__(self, audio: Any, model: Any, **options: Any) -> list[dict[str, Any]]:
+    def __call__(self, audio: Any, model: Any, **options: Any) -> list[dict[str, int]]:
         samples = _to_float32_mono(audio)
         probabilities = self.probabilities(samples, model)
         return self.timestamps_from_probs(
@@ -65,7 +288,7 @@ class ParallelSequenceVad:
         if chunks < 2:
             return model.audio_forward(samples, sampling_rate=SAMPLE_RATE)
 
-        while len(self.models) < chunks:  # one single-threaded ONNX session per worker
+        while len(self.models) < chunks:
             self.models.append(model if not self.models else self.load_model())
         bounds = np.linspace(0, frames, chunks + 1).astype(int)
 
@@ -80,47 +303,52 @@ class ParallelSequenceVad:
             return np.concatenate(list(pool.map(run, range(chunks))))
 
 
-def install_sequence_vad(diarizer: object, *, workers: int | None = None) -> bool:
-    """Swap a Silero-based Senko diarizer onto Silero's sequence ONNX model in place."""
-    if getattr(diarizer, "vad_model_type", None) != "silero":
-        return False
-    if not all(
-        hasattr(diarizer, name) for name in ("vad_model_silero", "get_speech_timestamps_silero")
-    ):
-        _log_skipped("SenkoInterfaceChanged")
-        return False
+class SileroOnnxVad:
+    """Silero sequence VAD returning speech segments in seconds."""
 
-    try:
-        from silero_vad import load_silero_vad
-        from silero_vad.utils_vad import get_speech_timestamps_from_probs
+    def __init__(
+        self,
+        model_path: str | Path,
+        *,
+        workers: int | None = None,
+        session_factory: Callable[[Path], Any] = SequenceVadSession,
+    ) -> None:
+        self.model_path = Path(model_path)
+        self.session_factory = session_factory
+        worker_count = min(MAX_VAD_WORKERS, os.cpu_count() or 1) if workers is None else workers
+        self.model = session_factory(self.model_path)
+        self.parallel_vad = ParallelSequenceVad(
+            lambda: self.session_factory(self.model_path),
+            speech_timestamps_from_probs,
+            workers=max(1, worker_count),
+        )
 
-        model = load_silero_vad(sequence=True)
-    except Exception as error:  # older silero-vad or no onnxruntime: keep the streaming model
-        _log_skipped(error.__class__.__name__)
-        return False
-
-    if workers is None:
-        workers = min(MAX_VAD_WORKERS, os.cpu_count() or 1)
-    diarizer.vad_model_silero = model
-    diarizer.get_speech_timestamps_silero = ParallelSequenceVad(
-        lambda: load_silero_vad(sequence=True),
-        get_speech_timestamps_from_probs,
-        workers=workers,
-    )
-    return True
-
-
-def _to_float32_mono(audio: Any) -> np.ndarray:
-    if hasattr(audio, "detach"):  # torch.Tensor, without importing torch
-        audio = audio.detach().cpu().numpy()
-    return np.ascontiguousarray(np.asarray(audio, dtype=np.float32).reshape(-1))
-
-
-def _log_skipped(error_type: str) -> None:
-    logger.warning(
-        "Keeping Silero streaming VAD",
-        extra={"event_name": "diarization.sequence_vad_skipped", "error_type": error_type},
-    )
+    def detect(self, samples: np.ndarray) -> list[VadSegment]:
+        speech_timestamps = self.parallel_vad(
+            samples,
+            self.model,
+            threshold=0.55,
+            min_speech_duration_ms=250,
+            min_silence_duration_ms=100,
+            speech_pad_ms=30,
+        )
+        return [
+            (float(ts["start"]) / SAMPLE_RATE, float(ts["end"]) / SAMPLE_RATE)
+            for ts in speech_timestamps
+        ]
 
 
-__all__ = ["ParallelSequenceVad", "install_sequence_vad"]
+__all__ = [
+    "CONTEXT_SAMPLES",
+    "DEFAULT_MAX_FRAMES",
+    "FRAME_SAMPLES",
+    "MAX_VAD_WORKERS",
+    "PARALLEL_CHUNK_SECONDS",
+    "ParallelSequenceVad",
+    "SAMPLE_RATE",
+    "SequenceVadSession",
+    "SileroOnnxVad",
+    "WARMUP_SECONDS",
+    "frame_blocks",
+    "speech_timestamps_from_probs",
+]

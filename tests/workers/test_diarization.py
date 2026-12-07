@@ -1,18 +1,35 @@
-import json
-import os
-import subprocess
-import sys
-import textwrap
+import wave
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from pydantic import ValidationError
 
 from stt_vault.core.models.api import DiarizationResult
-from stt_vault.processing.diarization import DiarizerManager, _create_senko_diarizer
+from stt_vault.processing.diarization import (
+    DiarizerManager,
+    _create_onnx_diarizer,
+    onnx_diarizer_factory,
+)
 from stt_vault.processing.diarization.contracts import ProviderDiarizationPayload
+from stt_vault.processing.diarization.pipeline import (
+    AudioFormatError,
+    OnnxDiarizer,
+    load_wav_16k_mono,
+)
+from stt_vault.workers.worker import create_diarizer
+
+
+def _write_wav(
+    path: Path, samples: np.ndarray, *, sample_rate: int = 16000, channels: int = 1
+) -> None:
+    pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
+    with wave.open(str(path), "wb") as wav_file:
+        wav_file.setnchannels(channels)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(pcm.tobytes())
 
 
 def test_diarization_model_rejects_malformed_provider_data() -> None:
@@ -29,8 +46,10 @@ def test_diarization_model_rejects_malformed_provider_data() -> None:
 
 def test_diarizer_manager_rejects_malformed_provider_result() -> None:
     class MalformedProvider:
-        def diarize(self, _wav_path: str, *, generate_colors: bool) -> ProviderDiarizationPayload:
-            assert generate_colors
+        def diarize(
+            self, _wav_path: str, *, generate_colors: bool = False
+        ) -> ProviderDiarizationPayload:
+            assert not generate_colors
             return {
                 "raw_segments": [{"start": "bad", "end": 1.0, "speaker": "SPEAKER_00"}],
                 "merged_segments": [],
@@ -47,12 +66,14 @@ def test_diarizer_manager_rejects_malformed_provider_result() -> None:
 
 def test_diarizer_manager_rejects_non_array_provider_centroid() -> None:
     class MalformedProvider:
-        def diarize(self, _wav_path: str, *, generate_colors: bool) -> ProviderDiarizationPayload:
-            assert generate_colors
+        def diarize(
+            self, _wav_path: str, *, generate_colors: bool = False
+        ) -> ProviderDiarizationPayload:
+            assert not generate_colors
             return {
                 "raw_segments": [],
                 "merged_segments": [],
-                "speaker_centroids": {"SPEAKER_00": [0.1, 0.2]},
+                "speaker_centroids": {"SPEAKER_00": [0.1, 0.2]},  # type: ignore[dict-item]
                 "timing_stats": {},
             }
 
@@ -68,9 +89,9 @@ def test_diarizer_manager_uses_injected_factory() -> None:
 
     class EmptyProvider:
         def diarize(
-            self, _wav_path: str, *, generate_colors: bool
+            self, _wav_path: str, *, generate_colors: bool = False
         ) -> ProviderDiarizationPayload | None:
-            assert generate_colors
+            assert not generate_colors
             return None
 
     provider = EmptyProvider()
@@ -85,179 +106,123 @@ def test_diarizer_manager_uses_injected_factory() -> None:
     assert manager._diarizer is provider
 
 
-@pytest.mark.parametrize(
-    ("device", "cuda_available", "expected_calls"),
-    [
-        ("cpu", False, ["disable_nnpack:False", "construct:cpu"]),
-        ("auto", False, ["cuda_available:False", "disable_nnpack:False", "construct:auto"]),
-        ("auto", True, ["cuda_available:True", "construct:auto"]),
-        ("cuda", True, ["construct:cuda"]),
-        ("mps", True, ["construct:mps"]),
-    ],
-)
-def test_senko_factory_disables_nnpack_before_cpu_model_construction(
-    monkeypatch: pytest.MonkeyPatch,
-    device: str,
-    cuda_available: bool,
-    expected_calls: list[str],
+def test_onnx_factory_and_create_diarizer_forward_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    calls: list[str] = []
+    captured: list[tuple[str, float, Path | None]] = []
 
-    class FakeDiarizer:
-        def __init__(self, *, device: str, warmup: bool, quiet: bool) -> None:
-            assert not warmup
-            assert quiet
-            calls.append(f"construct:{device}")
+    class FakeOnnxDiarizer:
+        def __init__(
+            self,
+            *,
+            device: str,
+            clustering_max_memory_mb: float,
+            models_dir: Path | None,
+        ) -> None:
+            captured.append((device, clustering_max_memory_mb, models_dir))
 
-    def is_available() -> bool:
-        raise AssertionError("NNPACK availability checks emit the warning being suppressed")
-
-    torch = ModuleType("torch")
-    torch.backends = SimpleNamespace(
-        nnpack=SimpleNamespace(
-            is_available=is_available,
-            set_flags=lambda enabled: calls.append(f"disable_nnpack:{enabled}"),
-        )
-    )
-    torch.cuda = SimpleNamespace(
-        is_available=lambda: calls.append(f"cuda_available:{cuda_available}") or cuda_available
-    )
-    senko = ModuleType("senko")
-    senko.Diarizer = FakeDiarizer
-    monkeypatch.setitem(sys.modules, "torch", torch)
-    monkeypatch.setitem(sys.modules, "senko", senko)
-    _create_senko_diarizer(device)
-
-    assert calls == expected_calls
-
-
-def test_public_senko_runtime_preserves_diarization_payload_through_manager(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class PublicDiarizer:
-        def __init__(self, *, device: str, warmup: bool, quiet: bool) -> None:
-            assert (device, warmup, quiet) == ("cuda", False, True)
-
-        def diarize(self, wav_path: str, *, generate_colors: bool) -> ProviderDiarizationPayload:
-            assert wav_path == "audio.wav"
-            assert generate_colors
+        def diarize(
+            self, _wav_path: str, *, generate_colors: bool = False
+        ) -> ProviderDiarizationPayload:
             return {
-                "raw_segments": [
-                    {"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00"},
-                    {"start": 1.0, "end": 2.0, "speaker": "SPEAKER_01"},
-                ],
-                "merged_segments": [
-                    {"start": 0.0, "end": 2.0, "speaker": "SPEAKER_00"},
-                ],
-                "speaker_centroids": {
-                    "SPEAKER_00": np.array([0.25, 0.75], dtype=np.float32),
-                },
-                "timing_stats": {"provider_time": 1.25},
+                "raw_segments": [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_01"}],
+                "merged_segments": [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_01"}],
+                "speaker_centroids": {"SPEAKER_01": np.array([0.25, 0.75], dtype=np.float32)},
+                "timing_stats": {"total_time": 0.5},
+                "vad": [(0.0, 1.0)],
             }
 
-    senko = ModuleType("senko")
-    senko.Diarizer = PublicDiarizer
-    monkeypatch.setitem(sys.modules, "senko", senko)
+    monkeypatch.setattr("stt_vault.processing.diarization.OnnxDiarizer", FakeOnnxDiarizer)
 
-    manager = DiarizerManager(
-        device="cuda",
-        idle_timeout_seconds=1,
-        diarizer_factory=_create_senko_diarizer,
+    _create_onnx_diarizer("cpu", clustering_max_memory_mb=256, models_dir=tmp_path)
+    factory = onnx_diarizer_factory(128, models_dir=tmp_path)
+    factory("cuda")
+
+    settings = SimpleNamespace(
+        senko_device="auto",
+        diarizer_idle_timeout_seconds=60,
+        clustering_max_memory_mb=512.0,
+        diarization_models_dir=tmp_path,
     )
-
+    manager = create_diarizer(settings)
     result = manager.diarize("audio.wav")
 
+    assert captured == [
+        ("cpu", 256, tmp_path),
+        ("cuda", 128, tmp_path),
+        ("auto", 512.0, tmp_path),
+    ]
     assert result is not None
-    assert [(segment.start, segment.end, segment.speaker) for segment in result.raw_segments] == [
-        (0.0, 1.0, "SPEAKER_00"),
-        (1.0, 2.0, "SPEAKER_01"),
-    ]
-    assert [
-        (segment.start, segment.end, segment.speaker) for segment in result.merged_segments
-    ] == [
-        (0.0, 2.0, "SPEAKER_00"),
-    ]
-    assert result.speaker_centroids == {"SPEAKER_00": [0.25, 0.75]}
-    assert result.timing_stats["provider_time"] == 1.25
-    assert isinstance(result.timing_stats["manager_diarize_wall_time"], float)
-    assert "manager_rss_mb_before" in result.timing_stats
-    assert "manager_rss_mb_after" in result.timing_stats
+    assert result.speaker_centroids == {"SPEAKER_01": [0.25, 0.75]}
     assert "senko_resource_stats" in result.timing_stats
+    assert isinstance(result.timing_stats["manager_diarize_wall_time"], float)
 
 
-def test_cpu_nnpack_disable_preserves_native_inference_output_and_suppresses_warning() -> None:
-    script = textwrap.dedent(
-        """
-        import json
-        import sys
-        from types import ModuleType
+def test_load_wav_validates_16k_mono_pcm(tmp_path: Path) -> None:
+    bad_rate = tmp_path / "48k.wav"
+    _write_wav(bad_rate, np.zeros(1600, dtype=np.float32), sample_rate=48000)
+    with pytest.raises(AudioFormatError, match="16kHz mono 16-bit"):
+        load_wav_16k_mono(bad_rate)
 
-        import torch
-
-
-        def run_model():
-            model = torch.nn.Conv1d(1, 1, kernel_size=3, bias=True)
-            with torch.no_grad():
-                model.weight.copy_(torch.tensor([[[0.25, -0.5, 0.75]]]))
-                model.bias.copy_(torch.tensor([0.125]))
-            samples = torch.tensor([[[1.0, -2.0, 3.0, -4.0, 5.0]]])
-            return model(samples).flatten().tolist()
+    stereo = tmp_path / "stereo.wav"
+    _write_wav(stereo, np.zeros(1600, dtype=np.float32), channels=2)
+    with pytest.raises(AudioFormatError, match="16kHz mono 16-bit"):
+        load_wav_16k_mono(stereo)
 
 
-        if sys.argv[1] == "enabled":
-            torch.backends.nnpack.set_flags(True)
-            print(json.dumps({"output": run_model()}))
-        else:
-            disable_calls = []
-            set_flags = torch.backends.nnpack.set_flags
+def test_onnx_diarizer_pipeline_orders_speakers_and_merges_segments(tmp_path: Path) -> None:
+    wav_path = tmp_path / "meeting.wav"
+    _write_wav(wav_path, np.zeros(16000 * 12, dtype=np.float32))
 
-            def track_set_flags(enabled):
-                disable_calls.append(enabled)
-                return set_flags(enabled)
+    # Two VAD segments: first yields 1 short subsegment (speaker 0, 1.0s),
+    # second yields 4 overlapping subsegments (speaker 1, ~3.3s total -> becomes SPEAKER_01).
+    stub_vad = SimpleNamespace(detect=lambda _samples: [(0.0, 1.0), (2.0, 5.3)])
 
-            torch.backends.nnpack.set_flags = track_set_flags
+    def fake_extract(fbanks):
+        embs = []
+        for idx in range(len(fbanks)):
+            if idx == 0:
+                embs.append(np.array([1.0, 0.0], dtype=np.float32))
+            else:
+                embs.append(np.array([0.0, 1.0], dtype=np.float32))
+        return np.stack(embs)
 
-            class Diarizer:
-                output = None
+    stub_embedder = SimpleNamespace(extract=fake_extract)
 
-                def __init__(self, *, device, warmup, quiet):
-                    assert device == "cpu"
-                    assert not warmup
-                    assert quiet
-                    type(self).output = run_model()
+    def fake_cluster(embeddings: np.ndarray) -> np.ndarray:
+        return np.argmax(embeddings, axis=1)
 
-            senko = ModuleType("senko")
-            senko.Diarizer = Diarizer
-            sys.modules["senko"] = senko
-
-            import stt_vault.processing.diarization as diarization
-
-            diarization._create_senko_diarizer("cpu")
-            print(json.dumps({"disable_calls": disable_calls, "output": Diarizer.output}))
-        """
+    diarizer = OnnxDiarizer(
+        device="cpu",
+        vad=stub_vad,
+        embedder=stub_embedder,
+        clustering=fake_cluster,
     )
-    source_root = Path(__file__).parents[2] / "src"
-    environment = os.environ | {
-        "PYTHONPATH": os.pathsep.join(
-            value for value in [str(source_root), os.environ.get("PYTHONPATH", "")] if value
-        )
+    payload = diarizer.diarize(str(wav_path))
+
+    assert payload is not None
+    assert payload["vad"] == [(0.0, 1.0), (2.0, 5.3)]
+    assert payload["merged_segments"][0]["speaker"] == "SPEAKER_02"
+    assert payload["merged_segments"][1]["speaker"] == "SPEAKER_01"
+    np.testing.assert_allclose(payload["speaker_centroids"]["SPEAKER_01"], [0.0, 1.0])
+    np.testing.assert_allclose(payload["speaker_centroids"]["SPEAKER_02"], [1.0, 0.0])
+    assert set(payload["timing_stats"]) >= {
+        "vad_time",
+        "fbank_time",
+        "embeddings_time",
+        "clustering_time",
+        "total_time",
     }
 
-    def run(mode: str) -> subprocess.CompletedProcess[str]:
-        result = subprocess.run(
-            [sys.executable, "-c", script, mode],
-            capture_output=True,
-            check=False,
-            env=environment,
-            text=True,
-        )
-        assert result.returncode == 0, result.stderr
-        return result
 
-    enabled = json.loads(run("enabled").stdout)
-    disabled = run("disabled")
-    disabled_result = json.loads(disabled.stdout)
+def test_onnx_diarizer_returns_none_when_no_speech_detected(tmp_path: Path) -> None:
+    wav_path = tmp_path / "silence.wav"
+    _write_wav(wav_path, np.zeros(16000, dtype=np.float32))
+    diarizer = OnnxDiarizer(
+        device="cpu",
+        vad=SimpleNamespace(detect=lambda _samples: []),
+        embedder=SimpleNamespace(extract=lambda _fb: AssertionError("should not run")),
+        clustering=lambda _embs: np.empty(0, dtype=int),
+    )
 
-    assert disabled_result["disable_calls"] == [False]
-    assert disabled_result["output"] == pytest.approx(enabled["output"], rel=1e-6, abs=1e-6)
-    assert "NNPACK.cpp:56" not in disabled.stderr
+    assert diarizer.diarize(str(wav_path)) is None
